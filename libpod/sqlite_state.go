@@ -50,17 +50,37 @@ const (
 	// and enable SQLite's broken-lock defenses (#29721).
 	// If WAL mode is not supported by the underlying filesystem (e.g. network filesystems
 	// lacking POSIX mmap), SQLite automatically falls back to standard journal mode.
+	//
+	// Hurd cannot reliably host WAL: the wal-index lives in a *-shm file
+	// coordinated with POSIX byte-range locks and MAP_SHARED mmap, neither
+	// of which is transactionally consistent across processes there. A
+	// long-lived holder (e.g. `podman attach`) then makes every other
+	// process's BEGIN fail with SQLITE_PROTOCOL ("locking protocol")
+	// after the WAL retry budget expires. DELETE mode uses only the
+	// database file locks, which do work on Hurd.
 	sqliteOptionJournalMode = "&_journal_mode=WAL"
+)
 
-	// sqliteOptionsBase is the set of connection options that are always applied.
-	sqliteOptionsBase = "?" +
+// sqliteOptionsBase is assembled in NewSqliteState because the journal
+// mode differs on Hurd (see sqliteOptionJournalMode); the other options
+// are platform-independent constants.
+func sqliteOptionsBase(journalMode string) string {
+	return "?" +
 		sqliteOptionLocation +
 		sqliteOptionSynchronous +
 		sqliteOptionForeignKeys +
 		sqliteOptionTXLock +
 		sqliteOptionCaseSensitiveLike +
-		sqliteOptionJournalMode
-)
+		"&_journal_mode=" + journalMode
+}
+
+// journalModeForOS selects the journal mode: DELETE on Hurd, WAL elsewhere.
+func journalModeForOS() string {
+	if goruntime.GOOS == "hurd" {
+		return "DELETE"
+	}
+	return "WAL"
+}
 
 // NewSqliteState creates a new SQLite-backed state database.
 func NewSqliteState(runtime *Runtime) (_ State, defErr error) {
@@ -88,7 +108,7 @@ func NewSqliteState(runtime *Runtime) (_ State, defErr error) {
 	}
 	sqliteOptionBusyTimeout := "&_busy_timeout=" + busyTimeout
 
-	dsn := dbPath + sqliteOptionsBase + sqliteOptionBusyTimeout
+	dsn := dbPath + sqliteOptionsBase(journalModeForOS()) + sqliteOptionBusyTimeout
 
 	conn, err := sql.Open("sqlite3", dsn)
 	if err != nil {
