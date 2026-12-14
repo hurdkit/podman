@@ -26,10 +26,19 @@ func SpecGenToOCI(ctx context.Context, s *specgen.SpecGenerator, rt *libpod.Runt
 		}
 		imageOs = inspectData.Os
 	} else {
-		imageOs = "freebsd"
+		// Hurd-hosted containers are Linux ELFs under runsc
+		// (gVisor Sentry implements the Linux ABI); there is no
+		// Hurd-native image OS. Default missing OS to linux.
+		imageOs = "linux"
 	}
 
-	if imageOs != "freebsd" && imageOs != "linux" {
+	// Images built on Hurd (e.g. `podman import` of a local tar)
+	// record Os=hurd; normalize to linux since runsc presents the
+	// Linux ABI to the sandbox regardless of host OS.
+	if imageOs == "hurd" {
+		imageOs = "linux"
+	}
+	if imageOs != "linux" {
 		return nil, fmt.Errorf("unsupported image OS: %s", imageOs)
 	}
 
@@ -65,51 +74,6 @@ func SpecGenToOCI(ctx context.Context, s *specgen.SpecGenerator, rt *libpod.Runt
 
 	if err := securityConfigureGenerator(s, &g, newImage, rtc); err != nil {
 		return nil, err
-	}
-
-	// Linux emulatioon
-	if imageOs == "linux" {
-		var mounts []spec.Mount
-		for _, m := range configSpec.Mounts {
-			switch m.Destination {
-			case "/proc":
-				m.Type = "linprocfs"
-				m.Options = []string{"nodev"}
-				mounts = append(mounts, m)
-				continue
-			case "/sys":
-				m.Type = "linsysfs"
-				m.Options = []string{"nodev"}
-				mounts = append(mounts, m)
-				continue
-			case "/dev", "/dev/pts", "/dev/shm", "/dev/mqueue":
-				continue
-			}
-		}
-		mounts = append(mounts,
-			spec.Mount{
-				Destination: "/dev",
-				Type:        "devfs",
-				Source:      "devfs",
-				Options: []string{
-					"ruleset=4",
-					"rule=path shm unhide mode 1777",
-				},
-			},
-			spec.Mount{
-				Destination: "/dev/fd",
-				Type:        "fdescfs",
-				Source:      "fdesc",
-				Options:     []string{},
-			},
-			spec.Mount{
-				Destination: "/dev/shm",
-				Type:        define.TypeTmpfs,
-				Source:      "shm",
-				Options:     []string{"notmpcopyup"},
-			},
-		)
-		configSpec.Mounts = mounts
 	}
 
 	// Devices

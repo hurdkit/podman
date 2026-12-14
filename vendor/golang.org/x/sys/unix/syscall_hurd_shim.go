@@ -15,11 +15,49 @@ package unix
 
 /*
 #include <sys/statfs.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/poll.h>
+#include <fcntl.h>
+#include <time.h>
+#include <unistd.h>
 #include <errno.h>
-static int hurd_statfs(const char *path, void *buf, int *errnop) {
-	int r = statfs(path, (struct statfs *)buf);
+#include <stddef.h>
+
+static int hurd_record_errno(int r, int *errnop) {
 	if (r != 0) *errnop = errno;
 	return r;
+}
+static int hurd_statfs(const char *path, void *buf, int *errnop) {
+	return hurd_record_errno(statfs(path, (struct statfs *)buf), errnop);
+}
+static int hurd_mknod(const char *path, unsigned int mode, unsigned long dev, int *errnop) {
+	return hurd_record_errno(mknod(path, (mode_t)mode, (dev_t)dev), errnop);
+}
+static int hurd_mknodat(int dirfd, const char *path, unsigned int mode, unsigned long dev, int *errnop) {
+	return hurd_record_errno(mknodat(dirfd, path, (mode_t)mode, (dev_t)dev), errnop);
+}
+static void hurd_sync_all(void) { sync(); }
+static int hurd_chroot(const char *path, int *errnop) {
+	return hurd_record_errno(chroot(path), errnop);
+}
+static int hurd_utimensat(int dirfd, const char *path, const struct timespec *times, int flags, int *errnop) {
+	return hurd_record_errno(utimensat(dirfd, path, times, flags), errnop);
+}
+static int hurd_poll(struct pollfd *fds, unsigned long nfds, int timeout, int *errnop) {
+	return hurd_record_errno(poll(fds, (nfds_t)nfds, timeout), errnop);
+}
+static int hurd_mlock(const void *addr, size_t len, int *errnop) {
+	return hurd_record_errno(mlock(addr, len), errnop);
+}
+static int hurd_munlock(const void *addr, size_t len, int *errnop) {
+	return hurd_record_errno(munlock(addr, len), errnop);
+}
+static int hurd_madvise(void *addr, size_t len, int advice, int *errnop) {
+	return hurd_record_errno(madvise(addr, len, advice), errnop);
+}
+static int hurd_clock_gettime(int clk, struct timespec *tp, int *errnop) {
+	return hurd_record_errno(clock_gettime((clockid_t)clk, tp), errnop);
 }
 */
 import "C"
@@ -27,7 +65,6 @@ import "C"
 import (
 	"errors"
 	"syscall"
-	"time"
 	"unsafe"
 )
 
@@ -250,37 +287,58 @@ func Fchmod(fd int, mode uint32) error {
 	return syscall.Fchmod(fd, mode)
 }
 
-// UtimesNanoAt sets access/modification times relative to a dir fd.
-// Stdlib only exports UtimesNano (AT_FDCWD, no flags) on Hurd and
-// keeps utimensat unexported; approximate: AT_FDCWD+0 delegates,
-// anything else returns ENOSYS, which storage/moby callers treat
-// as "no-op success" (utimes_unix.go, time_nonwindows.go).
+// UtimesNanoAt sets access/modification times relative to a dir fd
+// via glibc utimensat (cgo). Stdlib Hurd keeps its utimensat
+// wrapper unexported (UtimesNano only, AT_FDCWD, no flags).
 func UtimesNanoAt(dirfd int, path string, ts []Timespec, flags int) error {
-	if dirfd == AT_FDCWD && flags == 0 {
-		return syscall.UtimesNano(path, ts)
+	if len(ts) != 2 {
+		return syscall.EINVAL
 	}
-	return ENOSYS
+	cpath, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	var eno C.int
+	r := C.hurd_utimensat(C.int(dirfd), (*C.char)(unsafe.Pointer(cpath)), (*C.struct_timespec)(unsafe.Pointer(&ts[0])), C.int(flags), &eno)
+	if r != 0 {
+		return syscall.Errno(eno)
+	}
+	return nil
 }
 
-// Mknod creates a filesystem node. Stdlib Hurd has no wrapper;
-// callers in the remote graph (storage/system, moby/go-archive)
-// only need it to compile for GOOS=hurd. Return ENOSYS rather
-// than faking success so real local use fails loudly. Signature
-// matches x/sys/unix on Linux/Darwin: dev is int.
+// Mknod creates a filesystem node via glibc mknod (cgo). Stdlib
+// Hurd has no wrapper. Signature matches x/sys/unix on
+// Linux/Darwin: dev is int.
 func Mknod(path string, mode uint32, dev int) error {
-	return ENOSYS
+	cpath, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	var eno C.int
+	if r := C.hurd_mknod((*C.char)(unsafe.Pointer(cpath)), C.uint(mode), C.ulong(uint64(dev)), &eno); r != 0 {
+		return syscall.Errno(eno)
+	}
+	return nil
 }
 
 // Mknodat is the dirfd-relative form of Mknod.
 func Mknodat(dirfd int, path string, mode uint32, dev int) error {
-	return ENOSYS
+	cpath, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	var eno C.int
+	if r := C.hurd_mknodat(C.int(dirfd), (*C.char)(unsafe.Pointer(cpath)), C.uint(mode), C.ulong(uint64(dev)), &eno); r != 0 {
+		return syscall.Errno(eno)
+	}
+	return nil
 }
 
-// Sync flushes all filesystems. No stdlib Hurd wrapper; sync(2)
-// exists in Hurd glibc but is not wired in stdlib. Return ENOSYS
-// so callers surface the limitation explicitly.
+// Sync flushes all filesystems via glibc sync (cgo). No stdlib
+// Hurd wrapper exists.
 func Sync() error {
-	return ENOSYS
+	C.hurd_sync_all()
+	return nil
 }
 
 // Pread reads at an offset without changing the file position.
@@ -311,14 +369,20 @@ func Chdir(path string) error {
 	return syscall.Chdir(path)
 }
 
-// Chroot changes root directory. Stdlib Hurd has no wrapper (the
-// Hurd server model discourages chroot), but glibc exposes it;
-// implement via syscall.Chroot if present, else ENOSYS. Build
-// will tell us: stdlib hurd/amd64 does not export Chroot, so
-// return ENOSYS. Callers (buildah copier, chrootarchive) only
-// invoke this when running as root on a local engine path.
+// Chroot changes root directory via glibc chroot (cgo). Stdlib
+// Hurd exports no Chroot wrapper (the Hurd translator model
+// discourages it, but the syscall exists and buildah's copier
+// needs it for chroot isolation).
 func Chroot(path string) error {
-	return ENOSYS
+	cpath, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	var eno C.int
+	if r := C.hurd_chroot((*C.char)(unsafe.Pointer(cpath)), &eno); r != 0 {
+		return syscall.Errno(eno)
+	}
+	return nil
 }
 
 // Mkfifo creates a named pipe.
@@ -334,16 +398,29 @@ func NsecToTimeval(nsec int64) Timeval {
 	return syscall.NsecToTimeval(nsec)
 }
 
-// Lutimes sets times on a path without following symlinks.
-// Stdlib Hurd exports UtimesNano (follows links, AT_FDCWD) but
-// keeps utimensat unexported; approximate with UtimesNano for the
-// common case and document the symlink difference. Buildah's
-// lutimes caller treats errors as fatal for tar extraction, so
-// falling back to followed-link semantics is preferable to ENOSYS
-// for the remote client's compile-only need.
+// Lutimes sets times on a path without following symlinks, via
+// glibc utimensat(AT_SYMLINK_NOFOLLOW) (cgo). Timeval.Usec is
+// converted to nanoseconds; UTIME_OMIT sentinel passes through.
 func Lutimes(path string, ts []Timeval) error {
-	_ = ts
-	return ENOSYS
+	if len(ts) != 2 {
+		return syscall.EINVAL
+	}
+	// UTIME_OMIT sentinel (1<<30)-2 in nsec field means "leave
+	// unchanged" per POSIX; glibc utimensat handles it natively.
+	tts := [2]C.struct_timespec{
+		{tv_sec: C.long(ts[0].Sec), tv_nsec: C.long(ts[0].Usec) * 1000},
+		{tv_sec: C.long(ts[1].Sec), tv_nsec: C.long(ts[1].Usec) * 1000},
+	}
+	cpath, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	var eno C.int
+	// AT_SYMLINK_NOFOLLOW=0x100 on Hurd (see shim consts above).
+	if r := C.hurd_utimensat(-100, (*C.char)(unsafe.Pointer(cpath)), (*C.struct_timespec)(unsafe.Pointer(&tts[0])), 0x100, &eno); r != 0 {
+		return syscall.Errno(eno)
+	}
+	return nil
 }
 
 // Utsname mirrors syscall.Utsname for Hurd.
@@ -432,23 +509,43 @@ const (
 	MAP_ANON   = syscall.MAP_ANON
 )
 
-// Madvise is a no-op on Hurd: stdlib madvise always fails with
-// ENOSYS in the Go runtime (see golang-hurd GOHURD.md). bbolt calls
-// it after mmap and ignores the error class; returning ENOSYS
-// matches that expectation without pretending pages were advised.
+// Madvise advises the kernel on memory behavior via glibc
+// madvise (cgo). Note the Go runtime's Hurd madvise stub always
+// fails; this is x/sys-level madvise for bbolt etc., a different
+// call site that glibc Hurd does implement.
 func Madvise(b []byte, advice int) error {
-	return ENOSYS
+	if len(b) == 0 {
+		return nil
+	}
+	var eno C.int
+	if r := C.hurd_madvise(unsafe.Pointer(&b[0]), C.size_t(len(b)), C.int(advice), &eno); r != 0 {
+		return syscall.Errno(eno)
+	}
+	return nil
 }
 
-// Mlock/Munlock have no stdlib Hurd wrapper. Page locking for bbolt
-// is best-effort (it logs and continues on failure in mmap'd DBs);
-// return ENOSYS so callers take their fallback path.
+// Mlock/Munlock lock/unlock pages via glibc (cgo). No stdlib
+// Hurd wrappers exist; bbolt mmap locking uses these.
 func Mlock(b []byte) error {
-	return ENOSYS
+	if len(b) == 0 {
+		return nil
+	}
+	var eno C.int
+	if r := C.hurd_mlock(unsafe.Pointer(&b[0]), C.size_t(len(b)), &eno); r != 0 {
+		return syscall.Errno(eno)
+	}
+	return nil
 }
 
 func Munlock(b []byte) error {
-	return ENOSYS
+	if len(b) == 0 {
+		return nil
+	}
+	var eno C.int
+	if r := C.hurd_munlock(unsafe.Pointer(&b[0]), C.size_t(len(b)), &eno); r != 0 {
+		return syscall.Errno(eno)
+	}
+	return nil
 }
 
 // Clock IDs. Hurd glibc values: CLOCK_REALTIME=0, CLOCK_MONOTONIC=1
@@ -621,16 +718,31 @@ const (
 	POLLNVAL = 0x20
 )
 
-// Poll waits for events on fds. Stdlib Hurd syscall exports no
-// Poll wrapper (the runtime netpoller calls libc poll internally
-// via netpollWait), so there is no honest Go entry point without
-// a cgo shim. libpod's only caller (waitForConmonExit) polls a
-// pidfd; Hurd has no pidfd, getConmonPidFd returns -1 there, and
-// the caller falls back to Kill(pid,0) polling — which this shim
-// supports via Kill below. Return ENOSYS so any future caller
-// fails loudly instead of spinning on fabricated readiness.
+// Poll waits for events on fds via glibc poll (cgo). Stdlib
+// Hurd exports no Poll wrapper (the runtime netpoller calls libc
+// poll internally via netpollWait). libpod's caller
+// (waitForConmonExit) polls a pidfd; Hurd has no pidfd so
+// getConmonPidFd returns -1 there and the Kill(pid,0) fallback
+// runs — Poll is implemented regardless for correctness.
 func Poll(fds []PollFd, timeout int) (int, error) {
-	return 0, ENOSYS
+	if len(fds) == 0 {
+		// poll with no fds is a sleep; glibc handles timeout<0 as
+		// infinite wait, which would hang. x/sys callers always
+		// pass >=1 fd (pidfd watcher). Return ready=0 via timeout
+		// path by delegating with a null set.
+		var eno C.int
+		r := C.hurd_poll(nil, 0, C.int(timeout), &eno)
+		if r < 0 {
+			return 0, syscall.Errno(eno)
+		}
+		return int(r), nil
+	}
+	var eno C.int
+	r := C.hurd_poll((*C.struct_pollfd)(unsafe.Pointer(&fds[0])), C.ulong(len(fds)), C.int(timeout), &eno)
+	if r < 0 {
+		return 0, syscall.Errno(eno)
+	}
+	return int(r), nil
 }
 
 // SIGKILL/EINTR/ENOTEMPTY forwarded from syscall.
@@ -801,19 +913,23 @@ const (
 	ELOOP   = syscall.ELOOP
 )
 
-// ClockGettime returns the current time for the given clock.
-// Stdlib exposes no ClockGettime on Hurd. REALTIME is served from
-// time.Now (wall clock, sufficient for sdnotify timestamps);
-// monotonic clocks return ENOSYS — faking a monotonic value from
-// wall time would corrupt interval math in callers. The known
-// caller (go-systemd sdnotify) tolerates errors by logging.
+// MADV_* advice constants forwarded from syscall.
+const (
+	MADV_NORMAL     = syscall.MADV_NORMAL
+	MADV_RANDOM     = syscall.MADV_RANDOM
+	MADV_SEQUENTIAL = syscall.MADV_SEQUENTIAL
+	MADV_WILLNEED   = syscall.MADV_WILLNEED
+	MADV_DONTNEED   = syscall.MADV_DONTNEED
+)
+
+// ClockGettime returns the current time for the given clock via
+// glibc clock_gettime (cgo), all clocks including MONOTONIC.
+// Stdlib Hurd exports no ClockGettime wrapper.
 func ClockGettime(clk int, ts *Timespec) error {
-	if clk == CLOCK_REALTIME {
-		t := time.Now()
-		ts.Sec = t.Unix()
-		ts.Nsec = int64(t.Nanosecond())
-		return nil
+	var eno C.int
+	if r := C.hurd_clock_gettime(C.int(clk), (*C.struct_timespec)(unsafe.Pointer(ts)), &eno); r != 0 {
+		return syscall.Errno(eno)
 	}
-	return ENOSYS
+	return nil
 }
 

@@ -1,4 +1,4 @@
-//go:build solaris || darwin
+//go:build solaris || darwin || hurd
 
 package reexec
 

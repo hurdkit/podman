@@ -21,3 +21,13 @@ func openUnixSocket(path string) (*net.UnixConn, error) {
 	}
 	return net.DialUnix("unixpacket", nil, &net.UnixAddr{Name: tmpsockpath, Net: "unixpacket"})
 }
+
+// attachSocketPath is the on-disk attach socket for a container.
+func attachSocketPath(bundlePath, _ string) string {
+	return filepath.Join(bundlePath, "attach")
+}
+
+// execAttachSocketPath is the on-disk attach socket for an exec session.
+func execAttachSocketPath(bundlePath, _ string) string {
+	return filepath.Join(bundlePath, "attach")
+}

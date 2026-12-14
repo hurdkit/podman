@@ -855,7 +855,7 @@ func (r *ConmonOCIRuntime) AttachSocketPath(ctr *Container) (string, error) {
 		return "", fmt.Errorf("must provide a valid container to get attach socket path: %w", define.ErrInvalidArg)
 	}
 
-	return filepath.Join(ctr.bundlePath(), "attach"), nil
+	return attachSocketPath(ctr.bundlePath(), ctr.ID()), nil
 }
 
 // ExitFilePath is the path to a container's exit file.

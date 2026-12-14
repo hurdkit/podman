@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -297,7 +296,7 @@ func (r *ConmonOCIRuntime) ExecAttachSocketPath(ctr *Container, sessionID string
 		return "", fmt.Errorf("must provide a valid session ID to get attach socket path: %w", define.ErrInvalidArg)
 	}
 
-	return filepath.Join(ctr.execBundlePath(sessionID), "attach"), nil
+	return execAttachSocketPath(ctr.execBundlePath(sessionID), sessionID), nil
 }
 
 // This contains pipes used by the exec API.
