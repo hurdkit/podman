@@ -1,4 +1,4 @@
-//go:build linux || freebsd
+//go:build linux || freebsd || hurd
 
 package buildah
 
@@ -2075,16 +2075,6 @@ func (b *Builder) cleanupRunMounts(artifacts *runMountArtifacts) error {
 	// unlock locks we took, most likely for cache mounts
 	volumes.UnlockLockArray(artifacts.TargetLocks)
 	return nil
-}
-
-// setPdeathsig sets a parent-death signal for the process
-// the goroutine that starts the child process should lock itself to
-// a native thread using runtime.LockOSThread() until the child exits
-func setPdeathsig(cmd *exec.Cmd) {
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
 }
 
 func relabel(path, mountLabel string, shared bool) error {

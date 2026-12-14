@@ -241,6 +241,19 @@ func (td *TempDir) StageDeletion(path string) error {
 	fileName := fmt.Sprintf("%d-", td.counter) + filepath.Base(path)
 	destPath := filepath.Join(td.tempDirPath, fileName)
 	td.counter++
+	if isDir, err := isDirectory(path); err == nil && isDir && hurdDirRenameBroken() {
+		// Hurd workaround: rename(2) of a directory hangs in the
+		// filesystem translators on GNU/Hurd (verified: empty and
+		// populated dirs, same- and cross-directory, tmpfs and
+		// ext2fs; file renames work). Podman's --rm teardown and
+		// build cleanup hit this via vfs DeferredRemove and wedge
+		// forever holding storage locks. Remove immediately
+		// instead of staging: callers only require the path to be
+		// gone from its original location, and Cleanup's
+		// RemoveAll of the temp dir makes the deferred delete a
+		// no-op for this entry.
+		return system.EnsureRemoveAll(path)
+	}
 	return os.Rename(path, destPath)
 }
 

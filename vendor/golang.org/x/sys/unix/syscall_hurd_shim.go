@@ -152,6 +152,60 @@ const (
 // Flock_t mirrors syscall.Flock_t for Hurd.
 type Flock_t = syscall.Flock_t
 
+// Standard fd constants (x/sys/unix exposes these on BSD/Linux;
+// Hurd stdlib syscall does not name them).
+const (
+	Stdin  = 0
+	Stdout = 1
+	Stderr = 2
+)
+
+// WaitStatus mirrors syscall.WaitStatus for Hurd (used by
+// buildah run_common.go's runtime runner).
+type WaitStatus = syscall.WaitStatus
+
+// Pipe creates a pipe, returning read/write fds. Delegates to
+// stdlib syscall.Pipe (Hurd pipe(2) via libc).
+func Pipe(fd []int) error {
+	return syscall.Pipe(fd)
+}
+
+// Read reads from fd. Delegates to stdlib syscall.Read.
+func Read(fd int, p []byte) (n int, err error) {
+	return syscall.Read(fd, p)
+}
+
+// Write writes to fd. Delegates to stdlib syscall.Write.
+func Write(fd int, p []byte) (n int, err error) {
+	return syscall.Write(fd, p)
+}
+
+// Wait4 waits for child processes. Delegates to stdlib
+// syscall.Wait4.
+func Wait4(pid int, wstatus *WaitStatus, options int, rusage *Rusage) (wpid int, err error) {
+	return syscall.Wait4(pid, wstatus, options, rusage)
+}
+
+// F_GETFL fcntl command (matches stdlib syscall.F_GETFL on Hurd).
+const F_GETFL = syscall.F_GETFL
+
+// WNOHANG wait option (matches stdlib syscall.WNOHANG on Hurd).
+const WNOHANG = syscall.WNOHANG
+
+// Rusage mirrors syscall.Rusage for Hurd.
+type Rusage = syscall.Rusage
+
+// FcntlInt is the integer-arg fcntl used by x/sys/unix callers.
+// Stdlib Hurd exposes Fcntl(fd, cmd, arg) instead.
+func FcntlInt(fd uintptr, cmd int, arg int) (int, error) {
+	return syscall.Fcntl(int(fd), cmd, arg)
+}
+
+// SetNonblock toggles O_NONBLOCK via fcntl.
+func SetNonblock(fd int, nonblocking bool) error {
+	return syscall.SetNonblock(fd, nonblocking)
+}
+
 // Open opens a file. Signature matches x/sys/unix Open on other OSes.
 func Open(path string, mode int, perm uint32) (int, error) {
 	return syscall.Open(path, mode, perm)
@@ -437,7 +491,12 @@ func Uname(buf *Utsname) error {
 // silently succeeding. The remote client never calls this; it is
 // only needed so the package compiles for GOOS=hurd.
 func Unmount(target string, flags int) error {
-	return errors.New("unix: Unmount not implemented on hurd")
+	// Return the ENOSYS errno itself (not a formatted error) so
+	// callers' errors.Is(err, ENOSYS) / errno comparisons work:
+	// storage/pkg/mount's retry loop switches on err values
+	// (EBUSY/EINVAL), and a generic error would be misreported
+	// as a hard umount failure instead of "unsupported".
+	return syscall.ENOSYS
 }
 
 // --- File is included by the local-engine (libpod) build too. ---

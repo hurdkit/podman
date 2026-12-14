@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	"github.com/docker/go-units"
@@ -45,6 +47,16 @@ const (
 	PROC_REAP_ACQUIRE = 2
 	PROC_REAP_RELEASE = 3
 )
+
+// setPdeathsig sets a parent-death signal for the process; the
+// goroutine that starts the child process should lock itself to
+// a native thread using runtime.LockOSThread() until the child exits.
+func setPdeathsig(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
+}
 
 func procctl(idtype int, id int, cmd int, arg *byte) error {
 	_, _, e1 := unix.Syscall6(

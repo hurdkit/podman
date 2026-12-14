@@ -481,12 +481,12 @@ func writeExitFiles(a *createArgs, code int, watchErr error) {
 // Inheritance keeps reader registration continuous across the
 // handoff. Setsid detaches the child from the parent's session so
 // libpod's process-group cleanup cannot kill it.
-func spawnWatcher(argv []string, stdioReadEnds ...*os.File) error {
+func spawnWatcher(argv []string, stdioReadEnds ...*os.File) (int, error) {
 	exe := os.Args[0]
 	if !strings.Contains(exe, "/") {
 		p, err := exec.LookPath(exe)
 		if err != nil {
-			return fmt.Errorf("locating conmon-hurd binary: %w", err)
+			return 0, fmt.Errorf("locating conmon-hurd binary: %w", err)
 		}
 		exe = p
 	}
@@ -509,7 +509,10 @@ func spawnWatcher(argv []string, stdioReadEnds ...*os.File) error {
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.ExtraFiles = stdioReadEnds
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	return cmd.Process.Pid, nil
 }
 
 // runscWaitResult mirrors `runsc wait` stdout JSON:
@@ -576,17 +579,8 @@ func waitForContainerExit(a *createArgs) (int, error) {
 	// Mirror key events to <bundle>/watcher.log for forensics (the
 	// bundle userdata dir outlives the persist dir, which libpod
 	// cleans up after consuming the exit file).
-	wlog := func(format string, args ...any) {
-		if a.bundle == "" {
-			return
-		}
-		f, err := os.OpenFile(filepath.Join(a.bundle, "watcher.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-		if err != nil {
-			return
-		}
-		fmt.Fprintf(f, "%s "+format+"\n", append([]any{time.Now().Format(time.RFC3339)}, args...)...)
-		f.Close()
-	}
+	watcherLogInit(a.bundle)
+	wlog := watcherLogf
 	wlog("watcher start pid=%d pidFile=%s container=%s", sandboxPid, a.pidFile, a.containerID)
 
 	tryWait := func() (int, bool, error) {
@@ -608,6 +602,17 @@ func waitForContainerExit(a *createArgs) (int, error) {
 	// Phase 1: poll state until running (or stopped, meaning the
 	// running window was missed). Calling wait before running would
 	// burn the lifecycle in the CLI fallback (see doc comment).
+	//
+	// Delay the first poll briefly: in attached mode libpod issues
+	// `runsc start` ~1s after create, and state RPCs landing
+	// exactly during the start transition intermittently wedge
+	// the sandbox in `created` (guest never runs; verified
+	// repeatedly on Hurd while detached starts seconds later are
+	// reliable). Sandbox boot to running takes tens of seconds
+	// here, so a 3s delay costs nothing; fast guests that exit
+	// inside the window are still caught (stopped observation +
+	// phase-2 exitstatus fallback).
+	time.Sleep(3 * time.Second)
 	for time.Now().Before(deadline) {
 		out, err := run("state")
 		if err == nil {
@@ -625,7 +630,7 @@ func waitForContainerExit(a *createArgs) (int, error) {
 			wlog("state poll failed and sandbox dead: %v", err)
 			return 1, fmt.Errorf("sandbox died before running was observed: %v", err)
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(250 * time.Millisecond)
 	}
 	return 1, fmt.Errorf("timed out waiting for container to run")
 
@@ -654,6 +659,25 @@ waitNow:
 }
 
 // --- create mode ---
+
+// collectFIFO waits (bounded) for a blocking FIFO open goroutine
+// to deliver its result. Without a bound, a shell that dies
+// before opening its redirection write ends leaves the parent
+// blocked forever in the channel receive (goroutines leak,
+// libpod create hangs with no error). On timeout the caller
+// kills the spawn and reports failure; the blocked opener
+// goroutine exits with the process.
+func collectFIFO(ch <-chan *os.File, timeout time.Duration) (*os.File, error) {
+	select {
+	case f := <-ch:
+		if f == nil {
+			return nil, fmt.Errorf("fifo open failed")
+		}
+		return f, nil
+	case <-time.After(timeout):
+		return nil, fmt.Errorf("timed out opening fifo read end")
+	}
+}
 
 func doCreate(a *createArgs) error {
 	syncFD := envFD("_OCI_SYNCPIPE")
@@ -735,26 +759,20 @@ func doCreate(a *createArgs) error {
 	}
 	runtimeArgs = append(runtimeArgs, a.containerID)
 
-	logPath := k8sLogPath(a.logDriver)
-	stdoutLog := newK8sLogWriter(logPath, "stdout")
-	stderrLog := newK8sLogWriter(logPath, "stderr")
-	defer stdoutLog.Close()
-	defer stderrLog.Close()
-
 	// Sandbox stdio: named FIFOs in the bundle, mirroring a shell
 	// redirection (the configuration proven to work with the sentry
 	// on Hurd). Anonymous pipe fds from os.Pipe lose write
 	// capability somewhere in the conmon→create→prewarmer→sentry
 	// donation chain (guest writes fail EBADF while the same fds
-	// opened by path work): the sentry appears to reopen stdio by
-	// path, which anonymous pipes cannot satisfy. The watcher
-	// reopens the same FIFO paths (vs inheriting fds) so output
-	// keeps flowing after this parent exits.
+	// opened by path work). Reader registration continuity across
+	// the parent->watcher handoff is by FD inheritance (ExtraFiles),
+	// not reopen-by-path: reopening after the parent's read ends
+	// close hangs forever on Hurd's fifo translator (verified).
 	stdoutFIFO := filepath.Join(a.bundle, "stdio.stdout.fifo")
 	stderrFIFO := filepath.Join(a.bundle, "stdio.stderr.fifo")
 	// NB: do not remove the FIFOs here: the parent exits right after
-	// spawning the watcher, which reopens them by path; the watcher
-	// removes them when the container exits.
+	// spawning the watcher, which owns them from inherited read
+	// ends; the watcher removes the paths when the container exits.
 	for _, fifo := range []string{stdoutFIFO, stderrFIFO} {
 		_ = os.Remove(fifo)
 		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
@@ -821,11 +839,15 @@ func doCreate(a *createArgs) error {
 	// Collect the FIFO read ends (rendezvous with the shell's
 	// write-end opens completes the blocking opens). Held open
 	// but never read by the parent (see below).
-	stdoutR = <-stdoutRChan
-	stderrR = <-stderrRChan
-	if stdoutR == nil || stderrR == nil {
-		writeSync(syncPipe, syncInfo{Data: -1, Message: "opening stdio FIFO read ends failed"})
-		return fmt.Errorf("opening stdio FIFO read ends failed")
+	stdoutR, err = collectFIFO(stdoutRChan, 30*time.Second)
+	if err == nil {
+		stderrR, err = collectFIFO(stderrRChan, 30*time.Second)
+	}
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		writeSync(syncPipe, syncInfo{Data: -1, Message: fmt.Sprintf("opening stdio FIFO read ends failed: %v", err)})
+		return fmt.Errorf("opening stdio FIFO read ends failed: %w", err)
 	}
 
 	// The parent deliberately does NOT read the FIFOs: competing
@@ -839,8 +861,6 @@ func doCreate(a *createArgs) error {
 	// window buffers in the FIFOs (64KiB) until the watcher reads.
 	// stdoutTee/stderrTee are package-level and only set by the
 	// watcher; the parent never shuttles, so leave them nil here.
-	_ = stdoutLog
-	_ = stderrLog
 
 	// The sync data must be the sandbox pid (which libpod stores as
 	// the container pid and later kills/signals directly), not the
@@ -889,11 +909,21 @@ func doCreate(a *createArgs) error {
 			defer attachLnFile.Close()
 		}
 	}
-	if err := spawnWatcher(os.Args[1:], stdoutR, stderrR, attachLnFile); err != nil {
+	watcherPID, err := spawnWatcher(os.Args[1:], stdoutR, stderrR, attachLnFile)
+	if err != nil {
 		// No watcher means no exit files and a deaf attach socket;
 		// libpod has already consumed the sync success, so the
 		// failure surfaces in logs rather than as a create error.
 		fmt.Fprintf(os.Stderr, "conmon-hurd: spawning watcher: %v\n", err)
+	} else if a.conmonPidFile != "" && watcherPID > 0 {
+		// Libpod polls ConmonPID (from this pidfile) to detect
+		// container exit in WaitForExit. It must name the watcher
+		// daemon -- this parent exits immediately, and a dead-pid
+		// there makes `podman wait` return before the exit file
+		// exists ("no such exit code"). The C conmon's fork model
+		// records the daemon child's pid the same way. Overwrite
+		// the early self-write with the watcher's pid.
+		_ = os.WriteFile(a.conmonPidFile, []byte(strconv.Itoa(watcherPID)), 0o644)
 	}
 	return nil
 }
@@ -925,6 +955,39 @@ func readSandboxPid(pidFile string, cmd *exec.Cmd) (int, error) {
 // across the close, and recreating is safe because the socket path
 // still exists from the parent's Listen), forwards attach stdin to
 // the sandbox, runs `runsc wait`, and writes exit files.
+// Shared watcher.log handle. Opened once by runWatcher (and
+// lazily by waitForContainerExit's wlog via watcherLogf), written
+// under a mutex so shuttle and wait goroutines cannot interleave
+// partial lines. The fd leaks for the watcher's lifetime by
+// design (process exit closes it).
+var (
+	watcherLogMu   sync.Mutex
+	watcherLogFile *os.File
+	watcherLogPath string
+)
+
+func watcherLogInit(bundle string) {
+	watcherLogPath = filepath.Join(bundle, "watcher.log")
+}
+
+func watcherLogf(format string, args ...any) {
+	if watcherLogPath == "" {
+		return
+	}
+	watcherLogMu.Lock()
+	defer watcherLogMu.Unlock()
+	if watcherLogFile == nil {
+		f, err := os.OpenFile(watcherLogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return
+		}
+		watcherLogFile = f
+	}
+	fmt.Fprintf(watcherLogFile, "%s "+format+"\n", append([]any{time.Now().Format(time.RFC3339)}, args...)...)
+}
+
+func watcherLog(format string, args ...any) { watcherLogf(format, args...) }
+
 func runWatcher(argv []string) error {
 	a, err := parseCreateArgs(argv)
 	if err != nil {
@@ -996,15 +1059,24 @@ func runWatcher(argv []string) error {
 	// inherited via ExtraFiles (fds 3/4, see spawnWatcher) for the
 	// container's life. Diagnostics go to <bundle>/watcher.log
 	// (same convention as waitForContainerExit's wlog).
-	watcherLog := func(format string, args ...any) {
-		f, err := os.OpenFile(filepath.Join(a.bundle, "watcher.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-		if err != nil {
-			return
-		}
-		fmt.Fprintf(f, "%s "+format+"\n", append([]any{time.Now().Format(time.RFC3339)}, args...)...)
-		f.Close()
-	}
+	// Open watcher.log once (the per-call open/close made every
+	// shuttle read event two syscalls and interleaved appends
+	// from the two shuttle goroutines). Package-level helpers
+	// below share this handle under a mutex.
+	watcherLogInit(a.bundle)
 	shuttleDebug = watcherLog
+	if os.Getenv("CONMON_HURD_SHUTTLE_DEBUG") == "" {
+		// Per-read shuttle diagnostics are extremely noisy (one
+		// line per 8KiB read); keep only start/EOF lines unless
+		// explicitly requested.
+		shuttleDebug = func(format string, args ...any) {
+			if strings.Contains(format, "read n=") && !strings.Contains(format, "err=EOF") {
+				return
+			}
+			watcherLog(format, args...)
+		}
+	}
+	var shuttleWG sync.WaitGroup
 	for _, spec := range []struct {
 		fd   uintptr
 		name string
@@ -1017,7 +1089,9 @@ func runWatcher(argv []string) error {
 		{4, "stdio.stderr.fifo", attachPipeStderr, stderrTee, stderrLog, os.Stderr},
 	} {
 		f := os.NewFile(spec.fd, "watcher-"+spec.name)
+		shuttleWG.Add(1)
 		go func(f *os.File, typ byte, tee, logW, dst io.Writer) {
+			defer shuttleWG.Done()
 			defer f.Close()
 			shuttle(f, dst, logW, tee, typ)
 		}(f, spec.typ, spec.tee, spec.logW, spec.dst)
@@ -1027,13 +1101,44 @@ func runWatcher(argv []string) error {
 	if werr != nil {
 		fmt.Fprintf(os.Stderr, "conmon-hurd watcher: %v\n", werr)
 	}
-	// Signal attach clients EOF so their read side returns. The
-	// shuttles may still drain buffered FIFO data after this;
-	// clients that already left the set (stdin half-close) miss
-	// that tail, which matches the C conmon's close-on-exit-file
-	// behaviour closely enough for exit-code-driven clients.
-	attachConns.closeAll()
+	// Exit sequencing (all three steps, in order):
+	//  1. drain shuttles (below),
+	//  2. write exit files,
+	//  3. signal attach EOF (closeAll).
+	// Libpod's attached-run path treats attach EOF as "container
+	// done": it reads the exit code (exit file) and, for --rm,
+	// deletes the sandbox. EOF-before-exit-file races both (no
+	// file -> spurious RC=1; delete landing mid-wait -> FetchSpec
+	// failure). Exit-file-first makes EOF imply the code is
+	// recorded. Draining first (bounded) ensures buffered FIFO
+	// output reaches attach clients and the k8s log before EOF;
+	// clients that already left the set (stdin half-close) may
+	// still miss a tail that arrives after their half-close,
+	// matching the C conmon's close-on-exit behaviour closely
+	// enough for exit-code-driven clients.
+	// Drain buffered FIFO output BEFORE writing exit files and
+	// signalling attach EOF. Shuttle goroutines exit on FIFO
+	// EOF (writers gone at sandbox exit); skipping the join
+	// discards whatever tail they have not yet read (up to
+	// 64KiB per FIFO -- exactly the fast-container output most
+	// likely to still be buffered), and writeExitFiles-first
+	// lets libpod exit (closing the attach client's stdout)
+	// while the watcher is still trying to deliver it. Bounded
+	// join: a leaked write end (guest grandchild) must not
+	// hang watcher exit forever. Exit files still precede EOF
+	// and watcher death, so libpod's wait-for-exit-code sees a
+	// recorded code.
+	shuttleDone := make(chan struct{})
+	go func() {
+		shuttleWG.Wait()
+		close(shuttleDone)
+	}()
+	select {
+	case <-shuttleDone:
+	case <-time.After(10 * time.Second):
+	}
 	writeExitFiles(a, code, werr)
+	attachConns.closeAll()
 	// Clean up stdio FIFOs now that the container has exited (see
 	// doCreate for why the parent must not remove them).
 	_ = os.Remove(filepath.Join(a.bundle, "stdio.stdout.fifo"))
@@ -1290,10 +1395,15 @@ func runExecChild(argv []string) error {
 		defer w.Close()
 		_, _ = io.Copy(w, conn)
 	}()
-	stdoutPipe := <-stdoutChan
-	stderrPipe := <-stderrChan
-	if stdoutPipe == nil || stderrPipe == nil {
-		return fmt.Errorf("opening exec stdio FIFO read ends failed")
+	var stdoutPipe, stderrPipe *os.File
+	stdoutPipe, err = collectFIFO(stdoutChan, 30*time.Second)
+	if err == nil {
+		stderrPipe, err = collectFIFO(stderrChan, 30*time.Second)
+	}
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fmt.Errorf("opening exec stdio FIFO read ends failed: %w", err)
 	}
 	defer stdoutPipe.Close()
 	defer stderrPipe.Close()
@@ -1325,7 +1435,21 @@ func runExecChild(argv []string) error {
 	if code < 0 {
 		code = 1
 	}
-	wg.Wait()
+	// Bounded join: if a guest grandchild keeps the stdout FIFO
+	// write end open after the exec process exits, frameCopy
+	// never sees EOF and an unbounded Wait would hang the
+	// session (and libpod's exec cleanup) forever. The exit
+	// code is already known; give shuttles a grace period to
+	// flush buffered output, then proceed.
+	shuttleDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(shuttleDone)
+	}()
+	select {
+	case <-shuttleDone:
+	case <-time.After(10 * time.Second):
+	}
 	writeExitFiles(a, code, waitErr)
 	return nil
 }

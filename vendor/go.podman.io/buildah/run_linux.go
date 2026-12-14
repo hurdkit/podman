@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"sync"
 
 	"github.com/docker/go-units"
@@ -55,6 +57,16 @@ import (
 // binfmtRegistered makes sure we only try to register binfmt_misc
 // interpreters once, the first time we handle a RUN instruction.
 var binfmtRegistered sync.Once
+
+// setPdeathsig sets a parent-death signal for the process; the
+// goroutine that starts the child process should lock itself to
+// a native thread using runtime.LockOSThread() until the child exits.
+func setPdeathsig(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
+}
 
 func setChildProcess() error {
 	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, uintptr(1), 0, 0, 0); err != nil {

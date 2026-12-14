@@ -1,4 +1,4 @@
-//go:build !windows && !linux && !freebsd && !openbsd && !darwin
+//go:build !windows && !linux && !freebsd && !openbsd && !darwin && !hurd
 
 package mountinfo
 
