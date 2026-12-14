@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-multierror"
+	"github.com/moby/term"
 	"github.com/sirupsen/logrus"
 	"go.podman.io/common/pkg/config"
 	"go.podman.io/podman/v6/cmd/podman/registry"
@@ -30,7 +31,6 @@ import (
 	"go.podman.io/podman/v6/pkg/machine/shim/diskpull"
 	"go.podman.io/podman/v6/pkg/machine/vmconfigs"
 	"go.podman.io/podman/v6/utils"
-	"golang.org/x/term"
 )
 
 // List is done at the host level to allow for a *possible* future where
@@ -625,7 +625,7 @@ func startLocked(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, dirs *mac
 	if !conn.Default {
 		if updateSystemConn != nil {
 			updateDefaultConnection = *updateSystemConn
-		} else if term.IsTerminal(int(os.Stdin.Fd())) {
+		} else if term.IsTerminal(os.Stdin.Fd()) {
 			// Prompt for system connection update if there is a terminal
 			// on stdin
 			response, err := promptUpdateSystemConn()

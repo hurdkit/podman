@@ -21,7 +21,6 @@ import (
 	"go.podman.io/common/pkg/detach"
 	"go.podman.io/podman/v6/libpod/define"
 	"go.podman.io/podman/v6/pkg/bindings"
-	terminal "golang.org/x/term"
 )
 
 // The CloseWriter interface is used to determine whether we can do a  one-sided
@@ -103,7 +102,8 @@ func Attach(ctx context.Context, nameOrID string, stdin io.Reader, stdout io.Wri
 	// Unless all requirements are met, don't use "stdin" is a terminal
 	file, ok := stdin.(*os.File)
 	outFile, outOk := stdout.(*os.File)
-	needTTY := ok && outOk && terminal.IsTerminal(int(file.Fd())) && ctnr.Config.Tty
+	// moby/term IsTerminal: the x/term stub returns false on Hurd.
+	needTTY := ok && outOk && term.IsTerminal(file.Fd()) && ctnr.Config.Tty
 	if needTTY {
 		cleanup, err := setupTTYRawMode(file)
 		if err != nil {
@@ -370,7 +370,7 @@ func attachHandleResize(ctx, winCtx context.Context, winChange chan os.Signal, i
 }
 
 // Configure the given terminal for raw mode
-func setRawTerminal(file *os.File) (*terminal.State, error) {
+func setRawTerminal(file *os.File) (*term.State, error) {
 	state, err := makeRawTerm(file)
 	if err != nil {
 		return nil, err
@@ -391,7 +391,7 @@ func setupTTYRawMode(file *os.File) (func(), error) {
 	}
 
 	cleanup := func() {
-		if err := terminal.Restore(int(file.Fd()), state); err != nil {
+		if err := term.RestoreTerminal(file.Fd(), state); err != nil {
 			logrus.Errorf("Unable to restore terminal: %q", err)
 		}
 		logrus.SetFormatter(&logrus.TextFormatter{})
@@ -441,7 +441,7 @@ func ExecStartAndAttach(ctx context.Context, sessionID string, options *ExecStar
 	}
 
 	// If we are in TTY mode, we need to set raw mode for the terminal.
-	needTTY := terminalFile != nil && terminal.IsTerminal(int(terminalFile.Fd())) && isTerm
+	needTTY := terminalFile != nil && term.IsTerminal(terminalFile.Fd()) && isTerm
 
 	body := struct {
 		Detach bool   `json:"Detach"`

@@ -5,13 +5,13 @@ import (
 	"os"
 	"time"
 
+	"github.com/moby/term"
 	sig "go.podman.io/podman/v6/pkg/signal"
 	"golang.org/x/sys/windows"
-	"golang.org/x/term"
 )
 
 func makeRawTerm(stdin *os.File) (*term.State, error) {
-	state, err := term.MakeRaw(int(stdin.Fd()))
+	state, err := term.MakeRaw(stdin.Fd())
 	if err != nil {
 		return nil, err
 	}
@@ -50,10 +50,11 @@ func notifyWinChange(ctx context.Context, winChange chan os.Signal, _ *os.File, 
 			case <-timer.C:
 			}
 
-			w, h, err := term.GetSize(int(stdout.Fd()))
+			ws, err := term.GetWinsize(stdout.Fd())
 			if err != nil {
 				continue
 			}
+			w, h := int(ws.Width), int(ws.Height)
 			if w != lastW || h != lastH {
 				winChange <- sig.SIGWINCH
 				lastW, lastH = w, h
@@ -63,5 +64,9 @@ func notifyWinChange(ctx context.Context, winChange chan os.Signal, _ *os.File, 
 }
 
 func getTermSize(_ *os.File, stdout *os.File) (width, height int, err error) {
-	return term.GetSize(int(stdout.Fd()))
+	ws, err := term.GetWinsize(stdout.Fd())
+	if err != nil {
+		return 0, 0, err
+	}
+	return int(ws.Width), int(ws.Height), nil
 }

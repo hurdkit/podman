@@ -19,6 +19,7 @@ import (
 
 	securejoin "github.com/cyphar/filepath-securejoin"
 	ruser "github.com/moby/sys/user"
+	"github.com/moby/term"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/sirupsen/logrus"
 	"go.podman.io/common/pkg/config"
@@ -32,7 +33,6 @@ import (
 	"go.podman.io/storage/pkg/idtools"
 	"go.podman.io/storage/pkg/unshare"
 	stypes "go.podman.io/storage/types"
-	"golang.org/x/term"
 )
 
 // The flags that an [ug]id mapping can have
@@ -137,7 +137,7 @@ func ParseRegistryCreds(creds string) (*types.DockerAuthConfig, error) {
 	}
 	if password == "" {
 		fmt.Print("Password: ")
-		termPassword, err := term.ReadPassword(0)
+		termPassword, err := readPasswordNoEcho()
 		if err != nil {
 			return nil, fmt.Errorf("could not read password from terminal: %w", err)
 		}
@@ -148,6 +148,51 @@ func ParseRegistryCreds(creds string) (*types.DockerAuthConfig, error) {
 		Username: username,
 		Password: password,
 	}, nil
+}
+
+// readPasswordNoEcho reads one password line from stdin with echo
+// disabled. It replaces golang.org/x/term.ReadPassword, which is
+// a stub returning an error on Hurd (x/term has no Hurd support);
+// moby/term provides the same primitives platform-generically.
+// Reading is byte-wise so backspace editing matches the usual
+// terminal behavior, and the line ends at CR or LF.
+func readPasswordNoEcho() ([]byte, error) {
+	fd := os.Stdin.Fd()
+	oldState, err := term.SaveState(fd)
+	if err != nil {
+		return nil, err
+	}
+	if err := term.DisableEcho(fd, oldState); err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = term.RestoreTerminal(fd, oldState)
+		fmt.Println()
+	}()
+
+	var password []byte
+	buf := make([]byte, 1)
+	for {
+		n, err := os.Stdin.Read(buf)
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			continue
+		}
+		switch buf[0] {
+		case '\r', '\n':
+			return password, nil
+		case 0x7f, 0x08: // DEL, BS: erase last byte
+			if len(password) > 0 {
+				password = password[:len(password)-1]
+			}
+		case 0x03: // Ctrl-C: abort like an interrupted prompt
+			return nil, errors.New("interrupted")
+		default:
+			password = append(password, buf[0])
+		}
+	}
 }
 
 // StringMatchRegexSlice determines if a given string matches one of the given regexes, returns bool

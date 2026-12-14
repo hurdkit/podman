@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/moby/term"
 	"github.com/spf13/cobra"
 	"go.podman.io/common/pkg/completion"
 	"go.podman.io/common/pkg/download"
@@ -15,7 +16,6 @@ import (
 	"go.podman.io/podman/v6/pkg/domain/entities"
 	"go.podman.io/podman/v6/pkg/util"
 	"go.podman.io/storage/pkg/fileutils"
-	"golang.org/x/term"
 )
 
 var (
@@ -87,7 +87,7 @@ func load(cmd *cobra.Command, _ []string) error {
 			return err
 		}
 	} else {
-		if term.IsTerminal(int(os.Stdin.Fd())) {
+		if term.IsTerminal(os.Stdin.Fd()) {
 			return errors.New("cannot read from terminal, use command-line redirection or the --input flag")
 		}
 		outFile, err := os.CreateTemp(util.Tmpdir(), "podman")

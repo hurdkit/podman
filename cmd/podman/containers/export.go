@@ -5,13 +5,13 @@ import (
 	"os"
 	"strings"
 
+	"github.com/moby/term"
 	"github.com/spf13/cobra"
 	"go.podman.io/common/pkg/completion"
 	"go.podman.io/podman/v6/cmd/podman/common"
 	"go.podman.io/podman/v6/cmd/podman/parse"
 	"go.podman.io/podman/v6/cmd/podman/registry"
 	"go.podman.io/podman/v6/pkg/domain/entities"
-	"golang.org/x/term"
 )
 
 var (
@@ -70,7 +70,7 @@ func init() {
 func export(cmd *cobra.Command, args []string) error {
 	if len(outputFile) == 0 {
 		file := os.Stdout
-		if term.IsTerminal(int(file.Fd())) {
+		if term.IsTerminal(file.Fd()) {
 			return errors.New("refusing to export to terminal. Use -o flag or redirect")
 		}
 		exportOpts.Output = file

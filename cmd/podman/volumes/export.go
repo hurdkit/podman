@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/moby/term"
 	"github.com/spf13/cobra"
 	"go.podman.io/common/pkg/completion"
 	"go.podman.io/podman/v6/cmd/podman/common"
 	"go.podman.io/podman/v6/cmd/podman/registry"
 	"go.podman.io/podman/v6/pkg/domain/entities"
-	"golang.org/x/term"
 )
 
 var (
@@ -57,7 +57,7 @@ func export(cmd *cobra.Command, args []string) error {
 		if cmd.Flag("output").Changed {
 			return errors.New("must provide valid path for file to write to")
 		}
-		if term.IsTerminal(int(os.Stdout.Fd())) {
+		if term.IsTerminal(os.Stdout.Fd()) {
 			return errors.New("cannot write to terminal, use command-line redirection or the --output flag")
 		}
 		exportOpts.Output = os.Stdout
