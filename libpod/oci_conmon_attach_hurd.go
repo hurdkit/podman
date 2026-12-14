@@ -3,9 +3,14 @@
 package libpod
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 )
 
 // hurdAttachBufSize raises the attach socket buffers above the
@@ -68,4 +73,42 @@ func execAttachSocketPath(_, sessionID string) string {
 		id = id[:16]
 	}
 	return filepath.Join(hurdAttachDir, "exec-"+id)
+}
+
+// openControlFile returns a writer for terminal resize requests.
+// Under C conmon on Linux, <bundle>/ctl is a FIFO opened
+// O_WRONLY. On Hurd the shim serves resize requests on a
+// unixpacket socket behind a <bundle>/ctl symlink instead:
+// opening the socket node as a plain file fails EACCES
+// (verified), while a SEQPACKET dial through a short temp
+// symlink succeeds. Callers only Write and Close, so the dialed
+// conn is dup'd into an *os.File via net.UnixConn.File.
+func openControlFile(_ *Container, parentDir string) (*os.File, error) {
+	controlPath := filepath.Join(parentDir, "ctl")
+	var lastErr error
+	for range 600 {
+		conn, err := openUnixSocket(controlPath)
+		if err == nil {
+			f, ferr := conn.File()
+			_ = conn.Close()
+			if ferr != nil {
+				return nil, ferr
+			}
+			return f, nil
+		}
+		lastErr = err
+		// ENOENT/ECONNREFUSED mean the watcher has not bound the
+		// ctl socket yet (it starts after create returns); retry
+		// briefly like the FIFO variant does for a missing reader.
+		if !isRetryable(err) && !errors.Is(err, fs.ErrNotExist) {
+			// openUnixSocket wraps dial errors; a not-yet-bound
+			// socket surfaces as ENOENT or ECONNREFUSED inside.
+			msg := err.Error()
+			if !strings.Contains(msg, "no such file") && !strings.Contains(msg, "connection refused") {
+				return nil, fmt.Errorf("could not open ctl file for terminal resize: %w", err)
+			}
+		}
+		time.Sleep(time.Second / 10)
+	}
+	return nil, fmt.Errorf("timeout waiting for %q: %w", controlPath, lastErr)
 }

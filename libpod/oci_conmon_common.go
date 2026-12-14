@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -231,6 +232,15 @@ func (r *ConmonOCIRuntime) StartContainer(ctr *Container) error {
 
 // UpdateContainer updates the given container's cgroup configuration
 func (r *ConmonOCIRuntime) UpdateContainer(ctr *Container, resources *spec.LinuxResources) error {
+	// Hurd has no cgroups: runsc has no cgroup to update and
+	// rejects the call ("cgroup cannot be nil"). Resource limits
+	// are accepted at create/update time but not enforced,
+	// matching the rest of the Hurd resource handling; the caller
+	// has already persisted the new resources into the OCI spec.
+	if goruntime.GOOS == "hurd" {
+		logrus.Debugf("skipping runtime resource update on hurd (no cgroups): %s", ctr.ID())
+		return nil
+	}
 	runtimeDir, err := util.GetRootlessRuntimeDir()
 	if err != nil {
 		return err
@@ -421,6 +431,22 @@ func (r *ConmonOCIRuntime) StopContainer(ctr *Container, timeout uint, all bool)
 
 	// Give runtime a few seconds to make it happen
 	if err := waitContainerStop(ctr, killContainerTimeout); err != nil {
+		// On Hurd, a guest process blocked reading the stdin
+		// FIFO can wedge the sentry host thread: guest-directed
+		// SIGTERM/SIGKILL via runsc kill never take effect and
+		// the sandbox PID lingers indefinitely (verified
+		// boot101: runsc kill TERM and KILL both no-ops while
+		// the sentry spins). The sandbox PID is a host process
+		// on Hurd, so escalate to a host SIGKILL as the last
+		// resort, mirroring what the stop timeout promises.
+		if goruntime.GOOS == "hurd" && ctr.state.PID > 0 {
+			logrus.Warnf("Container %s did not die after SIGKILL on hurd, killing sandbox PID %d directly", ctr.Name(), ctr.state.PID)
+			if kerr := unix.Kill(ctr.state.PID, unix.SIGKILL); kerr == nil {
+				if werr := waitContainerStop(ctr, killContainerTimeout); werr == nil {
+					return nil
+				}
+			}
+		}
 		return err
 	}
 
@@ -698,21 +724,9 @@ func isRetryable(err error) bool {
 	return false
 }
 
-// openControlFile opens the terminal control file.
-func openControlFile(ctr *Container, parentDir string) (*os.File, error) {
-	controlPath := filepath.Join(parentDir, "ctl")
-	for range 600 {
-		controlFile, err := os.OpenFile(controlPath, unix.O_WRONLY|unix.O_NONBLOCK, 0)
-		if err == nil {
-			return controlFile, nil
-		}
-		if !isRetryable(err) {
-			return nil, fmt.Errorf("could not open ctl file for terminal resize for container %s: %w", ctr.ID(), err)
-		}
-		time.Sleep(time.Second / 10)
-	}
-	return nil, fmt.Errorf("timeout waiting for %q", controlPath)
-}
+// openControlFile opens the terminal control file. The Hurd
+// variant lives in oci_conmon_attach_hurd.go; the FIFO variant
+// is in oci_conmon_attach_fifo.go.
 
 // AttachResize resizes the terminal used by the given container.
 func (r *ConmonOCIRuntime) AttachResize(ctr *Container, newSize resize.TerminalSize) error {
@@ -732,6 +746,15 @@ func (r *ConmonOCIRuntime) AttachResize(ctr *Container, newSize resize.TerminalS
 
 // CheckpointContainer checkpoints the given container.
 func (r *ConmonOCIRuntime) CheckpointContainer(ctr *Container, options ContainerCheckpointOptions) (int64, error) {
+	// gVisor state checkpointing (CRIU-style dump of sandbox
+	// memory) is not implemented on the Hurd/machtrap platform:
+	// runsc checkpoint blocks forever talking to the sandbox
+	// (verified in-guest: wedges the sandbox in Stopping).
+	// Fail fast with the reason instead, mirroring the
+	// UpdateContainer cgroup guard above.
+	if goruntime.GOOS == "hurd" {
+		return 0, fmt.Errorf("checkpointing is not supported on hurd (sandbox state dump not implemented)")
+	}
 	// imagePath is used by CRIU to store the actual checkpoint files
 	imagePath := ctr.CheckpointPath()
 	if options.PreCheckPoint {

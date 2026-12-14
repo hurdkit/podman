@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	goruntime "runtime"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -51,6 +52,15 @@ func (c *Container) Commit(ctx context.Context, destImage string, options Contai
 	}
 
 	if (c.state.State == define.ContainerStateRunning || c.state.State == define.ContainerStateStopping) && options.Pause {
+		// Hurd cannot pause (no cgroups to freeze); committing a
+		// running container proceeds unpaused. The pause only
+		// guards snapshot consistency, and the no-overlay gofer
+		// rootfs has no separate snapshot to protect. Explicit
+		// "podman pause" still errors via pause(), unchanged.
+		if goruntime.GOOS == "hurd" {
+			logrus.Warnf("committing running container %q without pausing (pause unsupported on hurd)", c.ID())
+			goto commit
+		}
 		// The container lock is held, so no concurrent Commit can
 		// register a handler with the same name.
 		handlerName := fmt.Sprintf("commit-unpause-%s", c.ID())
@@ -72,6 +82,7 @@ func (c *Container) Commit(ctx context.Context, destImage string, options Contai
 		}()
 	}
 
+commit:
 	builderOptions := buildah.ImportOptions{
 		Container:           c.ID(),
 		SignaturePolicyPath: options.SignaturePolicyPath,

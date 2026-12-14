@@ -4,6 +4,7 @@ package libpod
 
 import (
 	"fmt"
+	goruntime "runtime"
 
 	"go.podman.io/podman/v6/libpod/define"
 )
@@ -16,7 +17,10 @@ func (c *Container) GetContainerStats(previousStats *define.ContainerStats) (*de
 	stats.ContainerID = c.ID()
 	stats.Name = c.Name()
 
-	if c.config.NoCgroups {
+	// Hurd containers never have cgroups, but their stats come from
+	// the sentry's own accounting via `runsc events`, not cgroupfs,
+	// so the NoCgroups gate must not apply there.
+	if c.config.NoCgroups && goruntime.GOOS != "hurd" {
 		return nil, fmt.Errorf("cannot run top on container %s as it did not create a cgroup: %w", c.ID(), define.ErrNoCgroups)
 	}
 
