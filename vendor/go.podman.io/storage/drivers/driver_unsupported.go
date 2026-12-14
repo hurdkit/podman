@@ -1,4 +1,4 @@
-//go:build !linux && !freebsd && !solaris && !darwin
+//go:build !linux && !freebsd && !solaris && !darwin && !hurd
 
 package graphdriver
 

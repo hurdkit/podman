@@ -482,7 +482,7 @@ func defaultEngineConfig() (*EngineConfig, error) {
 		"krun",
 		"ocijail",
 	})
-	c.RuntimeSupportsNoCgroups.Set([]string{"crun", "krun"})
+	c.RuntimeSupportsNoCgroups.Set([]string{"crun", "krun", "runsc"})
 	c.RuntimeSupportsKVM.Set([]string{"kata", "kata-runtime", "kata-qemu", "kata-fc", "krun"})
 	c.NoPivotRoot = false
 

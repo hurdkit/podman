@@ -6,3 +6,5 @@ const (
 	// netavarkRunDir is the run directory for the rootful temporary network files such as the ipam db.
 	netavarkRunDir = "/run/containers/networks"
 )
+
+const isHurdNetNoneStub = false

@@ -1,4 +1,4 @@
-//go:build dragonfly || freebsd || linux || netbsd || openbsd || darwin
+//go:build dragonfly || freebsd || linux || netbsd || openbsd || darwin || hurd
 
 package shim
 

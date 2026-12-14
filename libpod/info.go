@@ -1,4 +1,4 @@
-//go:build !remote && (linux || freebsd)
+//go:build !remote && (linux || freebsd || hurd)
 
 package libpod
 
@@ -11,8 +11,9 @@ import (
 	"os"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sirupsen/logrus"
 	"go.podman.io/buildah"
@@ -155,7 +156,10 @@ func (r *Runtime) hostInfo() (*define.HostInfo, error) {
 
 	duration, err := util.ReadUptime()
 	if err != nil {
-		return nil, fmt.Errorf("reading up time: %w", err)
+		// Hurd has no /proc/uptime; degrade to 0h 0m 0.00s rather
+		// than failing all of `podman info` (informational field).
+		logrus.Warnf("Reading up time failed, reporting zero: %v", err)
+		duration = 0
 	}
 
 	uptime := struct {
@@ -256,8 +260,8 @@ func (r *Runtime) storeInfo() (*define.StoreInfo, error) {
 	}
 	imageInfo := define.ImageStore{Number: len(images)}
 
-	var grStats syscall.Statfs_t
-	if err := syscall.Statfs(r.store.GraphRoot(), &grStats); err != nil {
+	var grStats unix.Statfs_t
+	if err := unix.Statfs(r.store.GraphRoot(), &grStats); err != nil {
 		return nil, fmt.Errorf("unable to collect graph root usage for %q: %w", r.store.GraphRoot(), err)
 	}
 	bsize := uint64(grStats.Bsize) //nolint:unconvert,nolintlint // Bsize is not always uint64 on Linux.

@@ -1,4 +1,4 @@
-//go:build !remote && (linux || freebsd) && cgo
+//go:build !remote && (linux || freebsd || hurd) && cgo
 
 package libpod
 

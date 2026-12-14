@@ -1,4 +1,4 @@
-//go:build linux || freebsd
+//go:build linux || freebsd || hurd
 
 package timezone
 
@@ -106,5 +106,5 @@ func copyTimezoneFile(containerRunDir, zonePath string) (string, error) {
 }
 
 func openDirectory(path string) (fd int, err error) {
-	return unix.Open(path, O_PATH|unix.O_CLOEXEC, 0)
+	return unix.Open(path, openDirFlags|unix.O_CLOEXEC, 0)
 }

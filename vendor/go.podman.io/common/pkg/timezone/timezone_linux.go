@@ -6,3 +6,5 @@ import (
 
 // O_PATH value on linux.
 const O_PATH = unix.O_PATH //nolint:staticcheck // ST1003: should not use ALL_CAPS
+
+const openDirFlags = O_PATH

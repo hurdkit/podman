@@ -1,4 +1,4 @@
-//go:build !linux && !darwin
+//go:build !linux && !darwin && !hurd
 
 package util //nolint:revive,nolintlint
 

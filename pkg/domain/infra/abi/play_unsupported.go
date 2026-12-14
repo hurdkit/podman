@@ -1,4 +1,4 @@
-//go:build freebsd && !remote
+//go:build (freebsd || hurd) && !remote
 
 package abi
 

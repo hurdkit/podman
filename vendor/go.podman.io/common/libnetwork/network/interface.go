@@ -1,4 +1,4 @@
-//go:build linux || freebsd
+//go:build linux || freebsd || hurd
 
 package network
 
@@ -38,9 +38,11 @@ func NetworkBackend(store storage.Store, conf *config.Config, syslog bool) (type
 
 func netavarkBackendFromConf(store storage.Store, conf *config.Config, syslog bool) (types.ContainerNetwork, error) {
 	netavarkBin, err := conf.FindHelperBinary(netavarkBinary, false)
-	if err != nil {
+	if err != nil && !isHurdNetNoneStub {
 		return nil, err
 	}
+	// On Hurd the stub backend never execs netavark; a missing
+	// binary is not an error (net=none only, see network_hurd.go).
 
 	aardvarkBin, _ := conf.FindHelperBinary(aardvarkBinary, false)
 
