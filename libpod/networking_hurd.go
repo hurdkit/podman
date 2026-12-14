@@ -21,6 +21,17 @@ func (r *Runtime) setupNetNS(_ *Container) error {
 }
 
 func (r *Runtime) configureNetNS(ctr *Container, _ string, _ bool) (status map[string]types.StatusBlock, rerr error) {
+	// Host mode needs no namespace setup on Hurd: specgen records
+	// it via WithNetMode without WithNetNS, so CreateNetNS stays
+	// false and this path is normally unreachable for it. Guard
+	// anyway so a host-mode container can never fall into the
+	// bridge-only error below (its NetMode would otherwise be
+	// reported as "none" by the spec fallback). Port mappings
+	// with host mode are discarded by specgen before create, so
+	// the port check stays first for bridge-mode containers.
+	if ctr.config.NetMode.IsHost() {
+		return nil, nil
+	}
 	if len(ctr.config.PortMappings) > 0 {
 		return nil, fmt.Errorf("port mappings are not supported on hurd (net=none only)")
 	}

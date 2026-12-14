@@ -192,6 +192,22 @@ func (c *Container) createInitRootfs() error {
 		return fmt.Errorf("creating infra container temporary directory: %w", err)
 	}
 
+	// Seed the empty rootfs with the run directory. On Linux the
+	// writable overlay upper absorbs mountpoint creation for
+	// /var/run/.containerenv at sandbox setup; on Hurd the rootfs
+	// is served read-only with no overlay upper, so the parent
+	// directory must already exist (verified: service containers
+	// failed setupFS with EPERM on a bare empty rootfs).
+	if runtime.GOOS == "hurd" {
+		runPath, err := c.getPlatformRunPath()
+		if err != nil {
+			return fmt.Errorf("determining run path for infra rootfs: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Join(tmpDir, runPath), 0o755); err != nil {
+			return fmt.Errorf("seeding run dir in infra rootfs: %w", err)
+		}
+	}
+
 	c.config.Rootfs = tmpDir
 	c.config.RootfsOverlay = true
 	return nil

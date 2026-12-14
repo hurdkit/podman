@@ -964,6 +964,23 @@ func WithNetNS(portMappings []nettypes.PortMapping, postConfigureNetNS bool, net
 	}
 }
 
+// WithNetMode records the network mode in the container config
+// without creating a network namespace. Used for modes that never
+// call WithNetNS (none, host) so the mode survives in the stored
+// config; ConfigToSpec (clone) relies on NetMode.IsNone() to
+// reconstruct --network none containers faithfully.
+// Conflicts with WithNetNS and WithNetNSFrom().
+func WithNetMode(netmode string) CtrCreateOption {
+	return func(ctr *Container) error {
+		if ctr.valid {
+			return define.ErrCtrFinalized
+		}
+
+		ctr.config.NetMode = namespaces.NetworkMode(netmode)
+		return nil
+	}
+}
+
 // WithExposedPorts includes a set of ports that were exposed by the image in
 // the container config, e.g. for display when the container is inspected.
 func WithExposedPorts(exposedPorts map[uint16][]string) CtrCreateOption {

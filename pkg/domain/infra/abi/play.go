@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -259,6 +260,13 @@ func (ic *ContainerEngine) PlayKube(ctx context.Context, body io.Reader, options
 
 	report := &entities.PlayKubeReport{}
 	validKinds := 0
+
+	// Hurd has no networking (net=none only); the default kube
+	// network below would fail late with an opaque error, so
+	// default kube pods to --network none there instead.
+	if goruntime.GOOS == "hurd" && len(options.Networks) == 0 {
+		options.Networks = []string{"none"}
+	}
 
 	// when no network options are specified, create a common network for all the pods
 	if len(options.Networks) == 0 {

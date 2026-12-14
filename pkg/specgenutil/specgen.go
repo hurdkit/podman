@@ -238,7 +238,12 @@ func setNamespaces(rtc *config.Config, s *specgen.SpecGenerator, c *entities.Con
 			return err
 		}
 	}
-	if c.Net != nil {
+	if c.Net != nil && !c.Net.Network.IsDefault() {
+		// See the Networks guard below: an unspecified (zero)
+		// CLI network must not clobber a pre-populated spec
+		// (clone). Explicit --network default is IsDefault too,
+		// but leaving the spec zero-value downstream means the
+		// same Default mode.
 		s.NetNS = c.Net.Network
 	}
 
@@ -627,8 +632,19 @@ func FillOutSpecGen(s *specgen.SpecGenerator, c *entities.ContainerCreateOptions
 	}
 
 	if c.Net != nil {
-		s.Networks = c.Net.Networks
-		s.NetworkOrder = c.Net.NetworkOrder
+		// Only overwrite network selection when the caller
+		// actually specified networks. Clone pre-populates the
+		// spec from the source container (ConfigToSpec) and then
+		// runs FillOutSpecGen with empty CLI network opts;
+		// stomping Networks/NetworkOrder/NetNS with empty values
+		// loses the source network mode (e.g. --network none,
+		// the only mode on Hurd) and fails validation. For
+		// regular create the spec starts empty, so skipping the
+		// zero-value assignment is equivalent.
+		if c.Net.Networks != nil {
+			s.Networks = c.Net.Networks
+			s.NetworkOrder = c.Net.NetworkOrder
+		}
 	}
 
 	if c.Net != nil {

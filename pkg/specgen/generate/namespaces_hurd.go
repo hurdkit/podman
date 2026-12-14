@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	spec "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/opencontainers/runtime-tools/generate"
 	"github.com/sirupsen/logrus"
 	"go.podman.io/podman/v6/libpod"
@@ -47,6 +48,30 @@ func specConfigureNamespaces(s *specgen.SpecGenerator, g *generate.Generator, rt
 	}
 	if _, ok := s.Env["HOSTNAME"]; !ok && s.Hostname != "" {
 		g.AddProcessEnv("HOSTNAME", hostname)
+	}
+
+	// Net: Hurd has no network namespaces, but the spec must still
+	// record the mode faithfully because libpod's NetworkMode()
+	// fallback (used when CreateNetNS is false) derives "host"
+	// from the ABSENCE of a network namespace entry and "none"
+	// from a present-but-pathless one. Without this, --network
+	// host containers inspect as "none" (boot90). Mirror the
+	// Linux twin: Host removes the entry, Private/NoNetwork keep
+	// a pathless entry, Path keeps its path. The sentry ignores
+	// Linux namespace entries on Hurd either way.
+	switch s.NetNS.NSMode {
+	case specgen.Path:
+		if err := g.AddOrReplaceLinuxNamespace(string(spec.NetworkNamespace), s.NetNS.Value); err != nil {
+			return err
+		}
+	case specgen.Host:
+		if err := g.RemoveLinuxNamespace(string(spec.NetworkNamespace)); err != nil {
+			return err
+		}
+	case specgen.Private, specgen.NoNetwork:
+		if err := g.AddOrReplaceLinuxNamespace(string(spec.NetworkNamespace), ""); err != nil {
+			return err
+		}
 	}
 
 	return nil

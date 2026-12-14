@@ -465,7 +465,15 @@ func ConfigToSpec(rt *libpod.Runtime, specg *specgen.SpecGenerator, containerID 
 			case "pid":
 				specg.PidNS = specgen.Namespace{NSMode: specgen.Default} // default
 			case "net":
+				// NetMode is recorded at create time for every
+				// mode (see namespaces.go); IsNone must be
+				// checked before IsPrivate, which is true for
+				// "none" (it only excludes host/container).
 				switch {
+				case conf.NetMode.IsNone():
+					specg.NetNS = specgen.Namespace{NSMode: specgen.NoNetwork}
+				case conf.NetMode.IsHost():
+					specg.NetNS = specgen.Namespace{NSMode: specgen.Host}
 				case conf.NetMode.IsBridge():
 					toExpose := make(map[uint16]string, len(conf.ExposedPorts))
 					for _, expose := range []map[uint16][]string{conf.ExposedPorts} {
@@ -490,10 +498,20 @@ func ConfigToSpec(rt *libpod.Runtime, specg *specgen.SpecGenerator, containerID 
 			case "cgroup":
 				specg.CgroupNS = specgen.Namespace{NSMode: specgen.Default} // default
 			case "ipc":
-				switch conf.ShmDir {
-				case "/dev/shm":
+				switch {
+				case conf.ShmDir == "/dev/shm":
 					specg.IpcNS = specgen.Namespace{NSMode: specgen.Host}
-				case "":
+				case conf.ShmDir == "" && conf.NoShmShare:
+					// Private IPC containers that never had a
+					// /dev/shm mount materialized (e.g. Hurd,
+					// where no shm mount is created) store an
+					// empty ShmDir just like --ipc none ones;
+					// NoShmShare is the Private marker set at
+					// create time. Without this, clone would
+					// reconstruct None and then reject the
+					// inherited default ShmSize.
+					specg.IpcNS = specgen.Namespace{NSMode: specgen.Private}
+				case conf.ShmDir == "":
 					specg.IpcNS = specgen.Namespace{NSMode: specgen.None}
 				default:
 					specg.IpcNS = specgen.Namespace{NSMode: specgen.Default} // default
@@ -598,6 +616,17 @@ func ConfigToSpec(rt *libpod.Runtime, specg *specgen.SpecGenerator, containerID 
 
 	specg.Networks = finalNetworks
 	specg.NetworkOrder = finalNetworkOrder
+
+	if conf.NetMode.IsNone() {
+		// A none-mode container carries no real networks (at
+		// most a synthetic "none" entry in conf.Networks), but
+		// a fresh --network none spec has no Networks at all.
+		// Drop both so clone reconstructs the same spec create
+		// would have made; keeping the empty-but-non-nil
+		// NetworkOrder trips the length check downstream.
+		specg.Networks = nil
+		specg.NetworkOrder = nil
+	}
 
 	mapSecurityConfig(conf, specg)
 

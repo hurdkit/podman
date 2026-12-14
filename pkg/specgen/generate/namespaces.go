@@ -349,6 +349,13 @@ func namespaceOptions(s *specgen.SpecGenerator, rt *libpod.Runtime, pod *libpod.
 	case specgen.Pasta:
 		val := "pasta"
 		toReturn = append(toReturn, libpod.WithNetNS(portMappings, postConfigureNetNS, val, nil))
+	case specgen.NoNetwork:
+		// No network namespace is created; only record the mode
+		// so clone can reconstruct it (previously NetMode stayed
+		// "" and ConfigToSpec misread the container as Private).
+		toReturn = append(toReturn, libpod.WithNetMode(string(specgen.NoNetwork)))
+	case specgen.Host:
+		toReturn = append(toReturn, libpod.WithNetMode(string(specgen.Host)))
 	case specgen.Bridge, specgen.Private, specgen.Default:
 		rtConfig, err := rt.GetConfigNoCopy()
 		if err != nil {
