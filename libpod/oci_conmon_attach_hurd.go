@@ -84,7 +84,15 @@ func execAttachSocketPath(_, sessionID string) string {
 // symlink succeeds. Callers only Write and Close, so the dialed
 // conn is dup'd into an *os.File via net.UnixConn.File.
 func openControlFile(_ *Container, parentDir string) (*os.File, error) {
-	controlPath := filepath.Join(parentDir, "ctl")
+	return openControlFilePath(nil, filepath.Join(parentDir, "ctl"))
+}
+
+// openControlFilePath dials the ctl socket at an explicit path.
+// The interactive CLI resize path (registerResizeFunc) writes
+// through the same gate as the API resize path instead of
+// open(2)ing the symlink directly, which fails EACCES on Hurd
+// because the target is a socket node, not a plain file.
+func openControlFilePath(_ *Container, controlPath string) (*os.File, error) {
 	var lastErr error
 	for range 600 {
 		conn, err := openUnixSocket(controlPath)

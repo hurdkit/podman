@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moby/term"
 	"github.com/spf13/cobra"
 	"go.podman.io/common/pkg/completion"
 	"go.podman.io/common/pkg/resize"
@@ -19,7 +20,6 @@ import (
 	"go.podman.io/podman/v6/pkg/domain/entities"
 	envLib "go.podman.io/podman/v6/pkg/env"
 	"go.podman.io/podman/v6/pkg/rootless"
-	"golang.org/x/term"
 )
 
 var (
@@ -196,8 +196,10 @@ func exec(cmd *cobra.Command, args []string) error {
 	// the asynchronous resize that follows attach. This matters for short-lived
 	// commands that read their window size at startup (e.g. `stty size`).
 	if execOpts.Tty {
-		if w, h, err := term.GetSize(int(os.Stdin.Fd())); err == nil {
-			execOpts.ConsoleSize = &resize.TerminalSize{Width: uint16(w), Height: uint16(h)}
+		// moby/term GetWinsize: x/term GetSize is unimplemented on
+		// Hurd, which silently dropped the initial exec size there.
+		if ws, err := term.GetWinsize(os.Stdin.Fd()); err == nil {
+			execOpts.ConsoleSize = &resize.TerminalSize{Width: ws.Width, Height: ws.Height}
 		}
 	}
 

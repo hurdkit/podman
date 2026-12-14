@@ -242,7 +242,7 @@ func (c *Container) Attach(ctx context.Context, streams *define.AttachStreams, k
 	go func() {
 		// Start resizing
 		if c.LogDriver() != define.PassthroughLogging && c.LogDriver() != define.PassthroughTTYLogging {
-			registerResizeFunc(resize, c.bundlePath())
+			registerResizeFunc(resize, c)
 		}
 
 		opts := new(AttachOptions)

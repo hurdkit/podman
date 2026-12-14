@@ -194,8 +194,12 @@ func Unmount(contentDir string) error {
 		// If fusermount|fusermount3 failed to unmount the FUSE file system, attempt unmount
 	}
 
-	// Ignore EINVAL as the specified merge dir is not a mount point
-	if err := system.Unmount(mergeDir); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.EINVAL) {
+	// Ignore EINVAL as the specified merge dir is not a mount point.
+	// ENOSYS likewise means "no unmount operation exists here" (Hurd has
+	// no mount namespaces; the shim's Unmount returns ENOSYS): the merge
+	// dir was never mounted on such hosts (overlay_hurd.go bind path),
+	// so there is nothing to undo.
+	if err := system.Unmount(mergeDir); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOSYS) {
 		return fmt.Errorf("unmount overlay %s: %w", mergeDir, err)
 	}
 	return nil

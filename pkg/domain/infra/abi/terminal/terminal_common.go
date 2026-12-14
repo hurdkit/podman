@@ -8,17 +8,22 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/moby/term"
 	"github.com/sirupsen/logrus"
 	"go.podman.io/common/pkg/resize"
 	"go.podman.io/podman/v6/libpod"
 	"go.podman.io/podman/v6/libpod/define"
-	"golang.org/x/term"
 )
 
 // ExecAttachCtr execs and attaches to a container
 func ExecAttachCtr(ctx context.Context, ctr *libpod.Container, execConfig *libpod.ExecConfig, streams *define.AttachStreams) (int, error) {
 	var resizechan chan resize.TerminalSize
-	haveTerminal := term.IsTerminal(int(os.Stdin.Fd()))
+	// moby/term rather than golang.org/x/term: x/term has no Hurd
+	// support and its isTerminal stub returns false unconditionally,
+	// which silently disables raw mode and resize forwarding for
+	// interactive attach on Hurd (the whole handleTerminalAttach
+	// branch is compiled away). moby/term probes via tcgetattr.
+	haveTerminal := term.IsTerminal(os.Stdin.Fd())
 
 	// Check if we are attached to a terminal. If we are, generate resize
 	// events, and set the terminal to raw mode
@@ -47,7 +52,12 @@ func ExecAttachCtr(ctx context.Context, ctr *libpod.Container, execConfig *libpo
 func StartAttachCtr(ctx context.Context, ctr *libpod.Container, stdout, stderr, stdin *os.File, detachKeys string, sigProxy bool, startContainer bool) error {
 	resize := make(chan resize.TerminalSize)
 
-	haveTerminal := term.IsTerminal(int(os.Stdin.Fd()))
+	// moby/term rather than golang.org/x/term: x/term has no Hurd
+	// support and its isTerminal stub returns false unconditionally,
+	// which silently disables raw mode and resize forwarding for
+	// interactive attach on Hurd (the whole handleTerminalAttach
+	// branch is compiled away). moby/term probes via tcgetattr.
+	haveTerminal := term.IsTerminal(os.Stdin.Fd())
 
 	// Check if we are attached to a terminal. If we are, generate resize
 	// events, and set the terminal to raw mode

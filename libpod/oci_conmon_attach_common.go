@@ -18,7 +18,6 @@ import (
 	"go.podman.io/common/pkg/resize"
 	"go.podman.io/podman/v6/libpod/define"
 	"go.podman.io/podman/v6/pkg/errorhandling"
-	"golang.org/x/sys/unix"
 )
 
 /* Sync with stdpipe_t in conmon.c */
@@ -208,10 +207,14 @@ func processDetachKeys(keys string) ([]byte, error) {
 	return detachKeys, nil
 }
 
-func registerResizeFunc(r <-chan resize.TerminalSize, bundlePath string) {
+func registerResizeFunc(r <-chan resize.TerminalSize, c *Container) {
 	resize.HandleResizing(r, func(size resize.TerminalSize) {
-		controlPath := filepath.Join(bundlePath, "ctl")
-		controlFile, err := os.OpenFile(controlPath, unix.O_WRONLY, 0)
+		// Route through openControlFilePath rather than open(2)ing
+		// <bundle>/ctl directly: on Hurd ctl is a symlink to a
+		// unixpacket socket and plain opens fail EACCES, silently
+		// dropping every interactive CLI resize (verified in-guest,
+		// while the API resize path through openControlFile worked).
+		controlFile, err := openControlFilePath(c, filepath.Join(c.bundlePath(), "ctl"))
 		if err != nil {
 			logrus.Debugf("Could not open ctl file: %v", err)
 			return

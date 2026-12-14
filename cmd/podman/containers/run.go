@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/moby/term"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"go.podman.io/common/pkg/auth"
@@ -18,7 +19,6 @@ import (
 	"go.podman.io/podman/v6/pkg/rootless"
 	"go.podman.io/podman/v6/pkg/specgen"
 	"go.podman.io/podman/v6/pkg/specgenutil"
-	"golang.org/x/term"
 )
 
 var (
@@ -114,7 +114,9 @@ func run(cmd *cobra.Command, args []string) error {
 		cliVals.Rm = true
 	}
 
-	if cliVals.TTY && cliVals.Interactive && !runOpts.Detach && !term.IsTerminal(int(os.Stdin.Fd())) {
+	// moby/term: x/term IsTerminal is a false stub on Hurd, which
+	// would warn spuriously for every interactive Hurd run.
+	if cliVals.TTY && cliVals.Interactive && !runOpts.Detach && !term.IsTerminal(os.Stdin.Fd()) {
 		logrus.Warnf("The input device is not a TTY. The --tty and --interactive flags might not work properly")
 	}
 

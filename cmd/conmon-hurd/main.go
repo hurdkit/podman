@@ -31,7 +31,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -47,9 +49,144 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const shimVersion = "conmon-hurd 0.2.0-dev (hurd/amd64)"
+
+// passthroughLogDriver is the -l value libpod passes for both the
+// passthrough and passthrough-tty log drivers (see
+// sharedConmonArgs): container stdio goes to the conmon process's
+// own stdout/stderr instead of a log file, and `podman logs`
+// refuses to read it back by design.
+const passthroughLogDriver = "passthrough"
+
+// isPassthrough reports whether this conmon invocation runs in
+// passthrough logging mode.
+func isPassthrough(a *createArgs) bool {
+	return a.logDriver == passthroughLogDriver
+}
+
+// ctlHashLen truncates SHA-256 hex digests used to key short
+// socket names in /run/libpod/attach (Hurd sun_path is 108 bytes).
+const ctlHashLen = 16
+
+// ctlSocketPath is the resize listener path for a bundle. Libpod's
+// AttachResize/ExecAttachResize write "1 <height> <width>\n" to
+// <bundle>/ctl, so the listener must be reachable at that exact
+// path; the bundle path is ~130 bytes and exceeds sun_path, so
+// libpod symlinks to a short temp path before dialing (the same
+// openUnixSocket trick attach sockets use). The ctl FIFO approach
+// this replaces never existed: writes failed ENOENT and the API
+// resize endpoints returned 500.
+func ctlSocketPath(bundle string) string {
+	sum := sha256.Sum256([]byte(bundle))
+	return filepath.Join("/run/libpod/attach", "ctl-"+fmt.Sprintf("%x", sum)[:ctlHashLen])
+}
+
+// winsizeTarget owns the PTY master a ctl listener resizes. Exec
+// sessions must listen before the master exists: libpod's HTTP exec
+// attach performs resize-before-start, dialing ctl while this child
+// is still blocked in Accept waiting for libpod's attach connection
+// -- a rendezvous that deadlocks until the Accept deadline misfires
+// the detached self-dial path and the session breaks (verified with
+// remote `exec -it`, whose start body carries initial h/w; API
+// clients sending neither never blocked). Sizes arriving before the
+// master are queued and applied on setMaster.
+type winsizeTarget struct {
+	mu      sync.Mutex
+	master  *os.File
+	pending *syscall.Winsize
+}
+
+func (t *winsizeTarget) setMaster(m *os.File, logf func(string, ...any)) {
+	t.mu.Lock()
+	t.master = m
+	pending := t.pending
+	t.pending = nil
+	t.mu.Unlock()
+	if pending != nil {
+		applyWinsize(m, int(pending.Row), int(pending.Col), logf)
+	}
+}
+
+func (t *winsizeTarget) apply(height, width int, logf func(string, ...any)) {
+	t.mu.Lock()
+	master := t.master
+	if master == nil {
+		t.pending = &syscall.Winsize{Row: uint16(height), Col: uint16(width)}
+	}
+	t.mu.Unlock()
+	if master != nil {
+		applyWinsize(master, height, width, logf)
+	}
+}
+
+// ctlListener serves libpod resize requests for one terminal: each
+// accepted connection carries one "1 <height> <width>" line, which
+// becomes a TIOCSWINSZ on the PTY master. The sentry forwards
+// SIGWINCH to the guest foreground group when the size changes.
+func ctlListener(path string, target *winsizeTarget, logf func(string, ...any)) {
+	_ = os.Remove(path)
+	ln, err := net.Listen("unixpacket", path)
+	if err != nil {
+		if logf != nil {
+			logf("ctl listen %s: %v", path, err)
+		}
+		return
+	}
+	if logf != nil {
+		logf("ctl listener ready %s", path)
+	}
+	for {
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		go serveCtlConn(conn, target, logf)
+	}
+}
+
+// serveCtlConn applies one resize line from libpod. Lines other
+// than TIOCSWINSZ (verb 1) are ignored: conmon's ctl protocol has
+// more verbs, but resize is the only one libpod emits here.
+func serveCtlConn(conn net.Conn, target *winsizeTarget, logf func(string, ...any)) {
+	defer conn.Close()
+	r := bufio.NewReader(conn)
+	line, err := r.ReadString('\n')
+	if err != nil && line == "" {
+		return
+	}
+	var verb, h, w int
+	if _, serr := fmt.Sscanf(line, "%d %d %d", &verb, &h, &w); serr != nil || verb != 1 {
+		if logf != nil {
+			logf("ctl bad line %q", line)
+		}
+		return
+	}
+	target.apply(h, w, logf)
+}
+
+// applyWinsize issues TIOCSWINSZ on the PTY master. Hurd's
+// struct winsize (ws_row, ws_col, ws_xpixel, ws_ypixel —
+// syscall.Winsize) has the same field order as Linux, and the
+// Hurd TIOCSWINSZ number encodes that struct, so the syscall
+// struct can be passed directly.
+func applyWinsize(master *os.File, height, width int, logf func(string, ...any)) {
+	if master == nil {
+		return
+	}
+	ws := syscall.Winsize{Row: uint16(height), Col: uint16(width)}
+	if err := syscall.Ioctl(int(master.Fd()), syscall.TIOCSWINSZ, uintptr(unsafe.Pointer(&ws))); err != nil {
+		if logf != nil {
+			logf("ctl TIOCSWINSZ %dx%d: %v", width, height, err)
+		}
+		return
+	}
+	if logf != nil {
+		logf("ctl resize %dx%d applied", width, height)
+	}
+}
 
 const (
 	attachPipeStdin  = 1
@@ -92,6 +229,7 @@ type createArgs struct {
 	noPivot         bool
 	exitCommand     string
 	exitCommandArgs []string
+	exitDelay       int
 	restore         string
 	sdNotifySocket  string
 	execMode        bool
@@ -111,7 +249,42 @@ const watcherEnv = "_CONMON_HURD_WATCHER"
 // child continues the session and owns stdio forwarding.
 const execEnv = "_CONMON_HURD_EXEC"
 
+// exitDelayEnv/exitDelayCmdEnv mark a detached helper spawned by
+// writeExitFiles to honor --exit-delay: sleep, then run the exit
+// command. The watcher/exec-child that calls writeExitFiles exits
+// immediately after, so the delay cannot be an in-process sleep;
+// a self re-exec helper outlives it (same pattern as watcherEnv).
+// The command is passed NUL-joined in the env var.
+const (
+	exitDelayEnv    = "_CONMON_HURD_EXIT_DELAY"
+	exitDelayCmdEnv = "_CONMON_HURD_EXIT_CMD"
+)
+
+// runExitDelayHelper waits out the requested delay, then runs the
+// exit command detached (Setsid, stdio inherited). Helper stdio
+// was already set by the spawner (passthrough stdout is /dev/null).
+func runExitDelayHelper() {
+	secs, err := strconv.Atoi(os.Getenv(exitDelayEnv))
+	if err != nil || secs <= 0 {
+		return
+	}
+	time.Sleep(time.Duration(secs) * time.Second)
+	parts := strings.Split(os.Getenv(exitDelayCmdEnv), "\x00")
+	if len(parts) == 0 || parts[0] == "" {
+		return
+	}
+	cmd := exec.Command(parts[0], parts[1:]...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	_ = cmd.Start()
+}
+
 func main() {
+	if os.Getenv(exitDelayEnv) != "" {
+		runExitDelayHelper()
+		return
+	}
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "--version", "-v", "--help", "-h":
@@ -199,7 +372,7 @@ func parseCreateArgs(argv []string) (*createArgs, error) {
 	fs.Func("log-label", "log labels", func(string) error { return nil })
 	fs.Func("log-size-max", "log size max", func(string) error { return nil })
 	fs.Func("log-max-files", "log max files", func(string) error { return nil })
-	fs.Func("exit-delay", "exit delay", func(string) error { return nil })
+	fs.IntVar(&a.exitDelay, "exit-delay", 0, "exit delay")
 	fs.Bool("log-rotate", false, "")
 	fs.Bool("s", false, "")
 	if err := fs.Parse(argv); err != nil {
@@ -583,8 +756,23 @@ func writeExitFiles(a *createArgs, code int, watchErr error) {
 			// Detached, cleanup proceeds once podman releases
 			// the lock on exit. The child inherits stdio so
 			// its diagnostics still land in conmon's log.
+			// Passthrough exception: watcher stdout IS the
+			// user's terminal there, and `podman cleanup`
+			// prints the container ID to stdout, which would
+			// append a spurious ID line to guest output
+			// (verified boot100). Detach stdout to /dev/null
+			// in passthrough mode; stderr still inherits.
 			cmd := exec.Command(parts[0], parts[1:]...)
-			cmd.Stdout = os.Stdout
+			if isPassthrough(a) {
+				if dn, derr := os.OpenFile(os.DevNull, os.O_RDWR, 0); derr == nil {
+					defer dn.Close()
+					cmd.Stdout = dn
+				} else {
+					cmd.Stdout = os.Stdout
+				}
+			} else {
+				cmd.Stdout = os.Stdout
+			}
 			cmd.Stderr = os.Stderr
 			// The watcher runs with watcherEnv/execEnv set in
 			// its own environment (see spawnWatcher/runExecChild);
@@ -605,7 +793,43 @@ func writeExitFiles(a *createArgs, code int, watchErr error) {
 			}
 			cmd.Env = env
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-			_ = cmd.Start()
+			// Honor --exit-delay: libpod passes a delay before
+			// conmon runs the cleanup exit command, so finished
+			// exec sessions remain inspectable/removable by
+			// clients (Docker semantics). Without it, cleanup
+			// removes the session immediately and the remote
+			// client fails with "no exec session found" instead
+			// of reporting the exit code (boot109). This process
+			// exits right after writeExitFiles, so the delay
+			// runs in a detached self re-exec helper.
+			if a.exitDelay > 0 {
+				delayEnv := append([]string{}, env...)
+				delayEnv = append(delayEnv,
+					exitDelayEnv+"="+strconv.Itoa(a.exitDelay),
+					exitDelayCmdEnv+"="+strings.Join(parts, "\x00"),
+				)
+				// Passthrough stdout detachment must carry over:
+				// the delayed helper inherits our stdout, which
+				// in passthrough mode is the user terminal, so
+				// point it at /dev/null exactly as above.
+				helper := exec.Command(os.Args[0])
+				helper.Env = delayEnv
+				helper.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+				if isPassthrough(a) {
+					if dn, derr := os.OpenFile(os.DevNull, os.O_RDWR, 0); derr == nil {
+						defer dn.Close()
+						helper.Stdout = dn
+					} else {
+						helper.Stdout = os.Stdout
+					}
+				} else {
+					helper.Stdout = os.Stdout
+				}
+				helper.Stderr = os.Stderr
+				_ = helper.Start()
+			} else {
+				_ = cmd.Start()
+			}
 		}
 	}
 }
@@ -657,8 +881,34 @@ func spawnWatcher(argv []string, stdioReadEnds ...*os.File) (int, error) {
 	// watcher logs to watcher.log and never writes control
 	// output to stdout, so detach both to /dev/null at spawn;
 	// runWatcher additionally redirects stderr to watcher.log
-	// for goroutine dumps.
-	if dn, derr := os.OpenFile(os.DevNull, os.O_RDWR, 0); derr == nil {
+	// for goroutine dumps. Passthrough mode is the exception:
+	// guest stdio IS the conmon's stdout by design, and libpod
+	// wires that to the user's terminal, so the watcher must
+	// inherit it or passthrough output is silently discarded.
+	passthrough := false
+	for i, arg := range argv {
+		if arg == "-l" && i+1 < len(argv) && argv[i+1] == passthroughLogDriver {
+			passthrough = true
+		}
+		if strings.HasPrefix(arg, "-l="+passthroughLogDriver) {
+			passthrough = true
+		}
+	}
+	if passthrough {
+		cmd.Stdout = os.Stdout
+		// Stdin too: in passthrough mode libpod's stdin is the
+		// guest's stdin (fleet-wide fd inheritance upstream).
+		// runWatcher pumps it into the guest stdin FIFO/PTY;
+		// without inheritance the guest reads an empty FIFO
+		// forever (boot100: passthrough -i cat wedged).
+		cmd.Stdin = os.Stdin
+		if dn, derr := os.OpenFile(os.DevNull, os.O_RDWR, 0); derr == nil {
+			defer dn.Close()
+			cmd.Stderr = dn
+		} else {
+			cmd.Stderr = os.Stderr
+		}
+	} else if dn, derr := os.OpenFile(os.DevNull, os.O_RDWR, 0); derr == nil {
 		defer dn.Close()
 		cmd.Stdout = dn
 		cmd.Stderr = dn
@@ -1038,6 +1288,27 @@ func doCreate(a *createArgs) error {
 		consoleLn = ln
 		defer consoleLn.Close()
 		defer os.Remove(consoleSocketPathFor(a.containerID))
+		// Libpod AttachResize opens <bundle>/ctl (a FIFO under C
+		// conmon) and writes "1 <h> <w>". The bundle path exceeds
+		// Hurd's 108-byte sun_path, so the listener lives at a
+		// short hashed path and <bundle>/ctl is a symlink to it:
+		// libpod dials through the symlink with its temp-path
+		// trick. The watcher owns the PTY master from spawn on,
+		// so the listener starts there; this parent-side symlink
+		// plus the socket file appear from watcher start (attach
+		// clients connect after create returns, so no gap).
+		ctlPath := ctlSocketPath(a.bundle)
+		ctlLink := filepath.Join(a.bundle, "ctl")
+		_ = os.Remove(ctlLink)
+		if lerr := os.Symlink(ctlPath, ctlLink); lerr != nil {
+			watcherLogf("parent ctl symlink %s -> %s: %v", ctlLink, ctlPath, lerr)
+		} else {
+			watcherLogf("parent ctl symlink %s -> %s bundle=%s", ctlLink, ctlPath, a.bundle)
+		}
+		defer func() {
+			_ = os.Remove(ctlLink)
+			_ = os.Remove(ctlPath)
+		}()
 	}
 
 	if a.conmonPidFile != "" {
@@ -1541,10 +1812,19 @@ func runWatcher(argv []string) error {
 	// wedge). Detach both fds from those pipes before anything
 	// else; diagnostics go to watcher.log, and control output
 	// never goes to stdout by design.
-	if a.terminal {
+	passthrough := isPassthrough(a)
+	if a.terminal && !passthrough {
 		watcherLogInit(a.bundle)
 		redirectStderrToWatcherLog()
 		_ = syscall.Dup2(int(devNullFd()), int(os.Stdout.Fd()))
+	} else if passthrough {
+		// Passthrough mode: libpod wires this process's stdout
+		// to the user's terminal and this watcher's guest stdio
+		// must land there (C conmon semantics). Stderr stays on
+		// watcher.log for goroutine dumps; stdout is guest data,
+		// so keep fd 1 and never write diagnostics to it.
+		watcherLogInit(a.bundle)
+		redirectStderrToWatcherLog()
 	}
 
 	attachSockPath := attachSocketPathFor(a.containerID, false)
@@ -1705,6 +1985,22 @@ func runWatcher(argv []string) error {
 	// runs have no attach client, but their output is read back via
 	// `podman logs` from the k8s log file, so the direct copy is
 	// unnecessary there too. Pass nil dst: logW + tee carry output.
+	// Passthrough mode is the exception: no k8s log file exists
+	// (k8sLogPath is empty, logW nil) and libpod refuses attach,
+	// so os.Stdout/os.Stderr are the only destination and guest
+	// output must go there or it is silently discarded (verified:
+	// `--log-driver passthrough` runs printed nothing).
+	var ptOut, ptErr io.Writer
+	if passthrough {
+		ptOut = os.Stdout
+		if a.terminal {
+			// Combined PTY stream: stdout only, matching the
+			// single-stream attach framing.
+			ptErr = nil
+		} else {
+			ptErr = os.Stdout
+		}
+	}
 	var shuttleWG sync.WaitGroup
 	if a.terminal {
 		// PTY master (ExtraFiles fd 7): one shuttle for the
@@ -1717,11 +2013,32 @@ func runWatcher(argv []string) error {
 		// best-effort by nature.
 		master := os.NewFile(7, "watcher-pty-master")
 		stdinW.w = master
+		// Serve libpod resize requests (see ctlListener) for the
+		// container's life. Started before sealAllFDs so the
+		// listener fd is sealed against runtime CLI spawns.
+		// The <bundle>/ctl symlink is (re)created here as well as
+		// in the parent: libpod's init/refresh path calls
+		// removeConmonFiles after create returns, deleting the
+		// parent's symlink (verified: symlink logged at create,
+		// absent while running). The watcher outlives that, so
+		// recreating here makes the listener reachable for the
+		// container's life.
+		{
+			ctlPath := ctlSocketPath(a.bundle)
+			ctlLink := filepath.Join(a.bundle, "ctl")
+			_ = os.Remove(ctlLink)
+			if serr := os.Symlink(ctlPath, ctlLink); serr != nil {
+				watcherLogf("watcher ctl symlink %s -> %s: %v", ctlLink, ctlPath, serr)
+			}
+		}
+		winsizeTgt := &winsizeTarget{}
+		winsizeTgt.setMaster(master, watcherLogf)
+		go ctlListener(ctlSocketPath(a.bundle), winsizeTgt, watcherLogf)
 		shuttleWG.Add(1)
 		go func() {
 			defer shuttleWG.Done()
 			defer master.Close()
-			shuttle(master, nil, stdoutLog, attachConns, attachPipeStdout)
+			shuttle(master, ptOut, stdoutLog, attachConns, attachPipeStdout)
 		}()
 		watcherLog("watcher terminal PTY shuttle started")
 	} else {
@@ -1733,8 +2050,8 @@ func runWatcher(argv []string) error {
 			logW io.Writer
 			dst  io.Writer
 		}{
-			{3, "stdio.stdout.fifo", attachPipeStdout, stdoutTee, stdoutLog, nil},
-			{4, "stdio.stderr.fifo", attachPipeStderr, stderrTee, stderrLog, nil},
+			{3, "stdio.stdout.fifo", attachPipeStdout, stdoutTee, stdoutLog, ptOut},
+			{4, "stdio.stderr.fifo", attachPipeStderr, stderrTee, stderrLog, ptErr},
 		} {
 			f := os.NewFile(spec.fd, "watcher-"+spec.name)
 			shuttleWG.Add(1)
@@ -1744,6 +2061,34 @@ func runWatcher(argv []string) error {
 				shuttle(f, dst, logW, tee, typ)
 			}(f, spec.typ, spec.tee, spec.logW, spec.dst)
 		}
+	}
+
+	// Passthrough stdin pump: libpod refuses attach in
+	// passthrough mode, so this process's stdin (inherited at
+	// spawn, see spawnWatcher) is the only guest-input source.
+	// Without it a passthrough -i guest blocks forever on an
+	// empty FIFO (boot100 wedge). EOF closes the FIFO writer
+	// (clientDisconnected semantics) so the guest reader sees
+	// EOF; terminal mode keeps the PTY master open (no EOF
+	// concept, session ends via guest exit or stop).
+	if passthrough && (a.stdin || a.terminal) {
+		go func() {
+			buf := make([]byte, 8192)
+			for {
+				n, rerr := os.Stdin.Read(buf)
+				if n > 0 {
+					if _, werr := stdinW.write(buf[:n]); werr != nil {
+						return
+					}
+				}
+				if rerr != nil {
+					if !a.terminal {
+						stdinW.clientDisconnected()
+					}
+					return
+				}
+			}
+		}()
 	}
 
 	// Seal every inherited fd close-on-exec before any child is
@@ -1806,6 +2151,10 @@ func runWatcher(argv []string) error {
 	// Guest stdin EOF for any lingering reader, then FIFO cleanup
 	// (see doCreate for why the parent must not remove them).
 	stdinW.closeEOF()
+	if a.terminal {
+		_ = os.Remove(filepath.Join(a.bundle, "ctl"))
+		_ = os.Remove(ctlSocketPath(a.bundle))
+	}
 	_ = os.Remove(filepath.Join(a.bundle, "stdio.stdout.fifo"))
 	_ = os.Remove(filepath.Join(a.bundle, "stdio.stderr.fifo"))
 	_ = os.Remove(filepath.Join(a.bundle, "stdio.stdin.fifo"))
@@ -2026,6 +2375,29 @@ func runExecChild(argv []string) error {
 	if ul, ok := ln.(*net.UnixListener); ok {
 		_ = ul.SetDeadline(time.Now().Add(execAcceptTimeout))
 	}
+	// Start the ctl listener BEFORE Accept for terminal sessions:
+	// libpod's HTTP exec attach resizes before dialing this attach
+	// socket, and that dial rendezvous deadlocks against Accept
+	// (see winsizeTarget). Sizes queue on winsizeTgt until
+	// runExecTerminal supplies the PTY master. The socket lives at
+	// a short hashed path behind a <bundle>/ctl symlink (bundle
+	// paths exceed Hurd's sun_path), mirroring doCreate.
+	var winsizeTgt *winsizeTarget
+	if a.terminal {
+		winsizeTgt = &winsizeTarget{}
+		ctlPath := ctlSocketPath(a.bundle)
+		ctlLink := filepath.Join(a.bundle, "ctl")
+		_ = os.Remove(ctlLink)
+		if lerr := os.Symlink(ctlPath, ctlLink); lerr == nil {
+			defer func() {
+				_ = os.Remove(ctlLink)
+				_ = os.Remove(ctlPath)
+			}()
+			go ctlListener(ctlPath, winsizeTgt, watcherLogf)
+		} else {
+			watcherLogf("exec ctl symlink %s -> %s: %v", ctlLink, ctlPath, lerr)
+		}
+	}
 	conn, err := ln.Accept()
 	watcherLogf("exec accept err=%v", err)
 	if err != nil {
@@ -2062,7 +2434,7 @@ func runExecChild(argv []string) error {
 	watcherLogf("exec session conn ready detached=%v", detachedExec)
 
 	if a.terminal {
-		return runExecTerminal(a, runtimeArgs, conn, syncPipe, detachedExec)
+		return runExecTerminal(a, runtimeArgs, conn, syncPipe, winsizeTgt, detachedExec)
 	}
 
 	// Spawn through /bin/sh with FIFO redirections (see doCreate).
@@ -2195,7 +2567,7 @@ const attachChunkSize = 8192 // conmonAttachBufferSize (8193) minus type byte
 // guest reported /dev/pts/0 and echoed input through the master.
 // Detached terminal execs have no client reading the master;
 // discarding still works (the guest just sees a reader).
-func runExecTerminal(a *createArgs, runtimeArgs []string, conn net.Conn, syncPipe *os.File, detachedExec bool) error {
+func runExecTerminal(a *createArgs, runtimeArgs []string, conn net.Conn, syncPipe *os.File, winsizeTgt *winsizeTarget, detachedExec bool) error {
 	consolePath := execConsoleSocketPathFor(a.containerUUID)
 	ln, err := listenConsoleSocket(consolePath)
 	if err != nil {
@@ -2258,6 +2630,10 @@ func runExecTerminal(a *createArgs, runtimeArgs []string, conn net.Conn, syncPip
 	}
 	defer master.Close()
 	watcherLogf("exec terminal master fd=%d detached=%v", master.Fd(), detachedExec)
+	// The ctl listener was started by runExecChild before Accept
+	// (see winsizeTarget); hand it the master now, applying any
+	// size libpod sent before the PTY existed.
+	winsizeTgt.setMaster(master, watcherLogf)
 
 	var wg sync.WaitGroup
 	wg.Add(1)

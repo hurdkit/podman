@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/moby/term"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	_ "go.podman.io/podman/v6/cmd/podman/artifact"
@@ -34,7 +35,6 @@ import (
 	"go.podman.io/podman/v6/pkg/rootless"
 	"go.podman.io/podman/v6/pkg/terminal"
 	"go.podman.io/storage/pkg/reexec"
-	"golang.org/x/term"
 )
 
 type logrusLogger struct{}
@@ -61,7 +61,7 @@ func main() {
 		cfg := registry.PodmanConfig()
 
 		args := []string{shell, "exec", "-i", "--wait", strconv.FormatUint(uint64(cfg.ContainersConfDefaultsRO.PodmanshTimeout()), 10)}
-		if term.IsTerminal(0) || term.IsTerminal(1) || term.IsTerminal(2) {
+		if term.IsTerminal(0) || term.IsTerminal(1) || term.IsTerminal(2) { //nolint:gosec // moby/term IsTerminal takes a raw fd
 			args = append(args, "-t")
 		}
 		args = append(args, cfg.ContainersConfDefaultsRO.Podmansh.Container, cfg.ContainersConfDefaultsRO.Podmansh.Shell)
