@@ -1,4 +1,4 @@
-//go:build (linux || freebsd) && !remote
+//go:build !remote
 
 package system
 
@@ -133,6 +133,9 @@ func service(cmd *cobra.Command, args []string) error {
 		TLSClientCAFile: srvArgs.TLSClientCAFile,
 	})
 }
+
+// restService is implemented per platform; see service_abi.go
+// (linux/freebsd) and service_hurd.go (Hurd).
 
 func resolveAPIURI(uri []string) (string, error) {
 	// When determining _*THE*_ listening endpoint --
