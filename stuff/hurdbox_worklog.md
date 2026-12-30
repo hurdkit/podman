@@ -1,0 +1,208 @@
+# Hurdbox Podman/GVisor Hurd cell — implementation worklog
+
+Date: 2026-12-30. Scope: Phase 0 spikes and Phase 1 Podman/gVisor wiring
+from `stuff/hurdbox_plan.md`, executed on a hurdkit `hurd.vm.qcow2` VM with
+the local Go/Hurd toolchain. Phase 2/3 Hurdbox backend work is left for the
+Hurdbox branch; the staging/runtime recipe is recorded below.
+
+Branches:
+- `venatiodecorus/podman` branch `hurdbox-cell` (base `hurd` + plan commit)
+- `venatiodecorus/gvisor` branch `hurdbox-cell` (base `hurd`)
+
+Toolchain used locally:
+- Hurd Go port: `/home/tony/dev/irc/hurdkit-go` (`GOOS=hurd`, `GOARCH=amd64`)
+- cross gcc: `/home/tony/opt/x86_64-gnu/bin/x86_64-gnu-gcc`
+- gVisor export/stage: `HURD_REF=hurdbox-cell bash sync-go-export-hurd.sh`
+
+## Results by gate
+
+### P0.1 — build and stage (PASS)
+- Podman build script `hack/hurd-build.sh` committed in the Podman branch
+  produces `podman` (~68.6 MB), `conmon-hurd` (~9.6 MB), and
+  `stuff/catatonit/catatonit` (2528 B).
+- gVisor `sync-go-export-hurd.sh` produces a 37 MB stage tarball containing
+  `runsc` (~21.9 MB), `gvisor-bin/gvisor_sentry` (~50.1 MB), and
+  `gvisor-bin/gvisor-sentry-prewarmer`.
+- Fresh `hurd.vm.qcow2` VM install: extract stage under `/usr/local/bin`,
+  install `conmon-hurd` at `/usr/local/libexec/podman/conmon`, catatonit at
+  both `/usr/local/libexec/podman` and `/usr/libexec/podman`, podman at
+  `/usr/local/bin/podman`; `/etc/containers/storage.conf` with
+  `driver="vfs"`, graphroot `/run/podman-storage`, runroot
+  `/run/podman-runroot`; `/etc/containers/policy.json` with
+  `insecureAcceptAnything`.
+- Fresh-VM evidence: `podman version` reports `OS/Arch: hurd/amd64`,
+  `podman info` discovers conmon-hurd and runsc/machtrap, `podman pull
+  --platform linux/amd64 docker.io/library/alpine:latest` succeeds, and
+  `podman run --rm --network=none alpine /bin/echo FRESH_HELLO` prints
+  `FRESH_HELLO` rc=0.
+
+### P0.2 — workspace bind through Hurd 9pfs (PASS)
+- Host `9p-server.py` workspace + Hurd `settrans -ca <same-path> /hurd/9pfs
+  10.0.2.2:<port>` + `podman run -v <same-path>:<same-path>:rw`.
+- Verified: container reads/writes host files through 9pfs; path containing a
+  space works; read-only bind returns EROFS on write; missing host source
+  fails loudly (`mounting submounts ... errno 2`, rc=126); workspace under
+  `/tmp` works; sibling host sentinel is not visible; symlink within
+  workspace resolves, symlink to an outside path is not followed/visible.
+- Note: early 9pfs binds appeared as an empty directory due to the
+  `O_NOFOLLOW` translator bug below, not mount ordering; after the fix both
+  normal and `/tmp` workspace paths work.
+
+### P0.3 — host networking / proxy reachability (PASS)
+- Standalone `runsc --network=host` and Podman `--network=host` work on
+  Hurd: container reaches host services on `10.0.2.2:<port>` through Hurd
+  pfinet.
+- Podman wiring (commit `0a0b49a556`): Hurd `sharedConmonArgs` adds
+  `--runtime-arg --network=host` when the container's network mode is
+  `host`; no manual `--runtime-flag` is needed. Default/no-network containers
+  do not get hostinet.
+- Restricted QEMU VM (`restrict=on`, `ipv6=off`, only
+  `guestfwd=tcp:10.0.2.2:18082-cmd:<relay proxy>`), with a container using
+  `--network=host`:
+  - forwarded proxy request returned 200 `{"id": "fixture-model", ...}`
+    (credproxy forwarded to fake provider and injected the secret);
+  - direct host fixture on unforwarded port 18081 was refused (`Connection
+    refused` / `DIRECT_BLOCKED`);
+  - `--network=none` to the forwarded port was `Network unreachable`
+    (`NONE_BLOCKED`).
+- Podman default `podman run ...` without `--network` still fails loudly
+  with `networking is not supported on hurd (net=none only)` because specgen
+  defaults to bridge; a cell must pass `--network=host` or `--network=none`.
+
+### P0.4 — Linux agent in container (PASS)
+- glibc Linux image `node:22-bookworm-slim` runs (node v22.24.0 under
+  machtrap), and smaller `node:22-alpine` (musl) runs too.
+- Pi 1.5.0 bundle runs in `node:22-alpine` with
+  `/opt/hurdbox/agents/pi/modules` and workspace bind-mounted at same path.
+  Through host credproxy + `tests/fake_provider.py`, Pi returned
+  `PI_RESPONSE_OK` (3 POST `/v1/chat/completions`, all `ALLOW ... cred=yes`
+  in proxy audit), wrote `agent-edit.txt` (`from-pi`) on the host workspace
+  via 9pfs, injected `Bearer fixture-provider-token-only` in place of the
+  dummy key, and did not expose the outside sentinel in provider traffic.
+- Linux Crush `/usr/bin/crush` is glibc dynamically linked; in
+  `node:22-alpine` it runs after `apk add --no-cache gcompat`
+  (`crush version v1.1.0`). A prebuilt cell agent image must include
+  `gcompat` (or use a glibc base image).
+
+### Phase 1 — fresh-VM repeat and cell container lifecycle (PASS)
+- Rebuilt both branches from committed trees using the committed scripts:
+  `hack/hurd-build.sh` and `HURD_REF=hurdbox-cell sync-go-export-hurd.sh`;
+  installed on a fresh VM; `podman pull --platform linux/amd64 alpine`,
+  `podman run --network=none ... echo` rc=0, and `--network=host` fetch from
+  `10.0.2.2:18080` returned `HOSTINET-OK` with no extra runtime flag.
+- Long-lived cell lifecycle: `podman run -d --name cell --init
+  --network=host alpine ... sleep`, `podman exec cell ...` rc=0, `podman
+  stop cell` rc=0, `podman rm -f cell` rc=0, `podman ps -a` empty; disk free
+  recovered to ~1.3 GB after removal.
+
+## Issues encountered and fixes
+
+1. **gVisor export build drifted / missing Hurd x/sys (fixed in gVisor).**
+   - A fresh clone's `sync-go-export-hurd.sh` checked out floating
+     `origin/go` HEAD (2026-12-30), which pulled unrelated upstream API drift
+     (new passt/netip code, mseal, etc.) and x/sys v0.50 lacking Hurd
+     `Winsize`/`Termios`; `go build ./runsc` failed.
+   - Root cause: the original worktree had been pinned to the synthetic go
+     export commit for branch base `3cfd83e7a` (`499248496`); the script did
+     not pin it, and upstream x/sys has no Hurd generated types.
+   - Fix: `sync-go-export-hurd.sh` now defaults `GO_EXPORT_REF` to the go
+     branch commit at the Hurd branch's merge-base and checks out/refreshes
+     the export worktree there; overlays
+     `tools/hurd-xsys/unix/{syscall_hurd_shim.go,types_hurd.go}` into an
+     x/sys copy and adds `go mod edit -replace golang.org/x/sys=...`.
+     Also honors `GOROOT`, `GVISOR`, `CC`, `HURD_REF` instead of hardcoded
+     paths. Commits `4d677b65a`, `ed7b5b22f`.
+   - Residual: `tools/hurd-xsys` is a copied shim; proper fix is Hurd x/sys
+     support upstream. Re-syncing to a newer master later will require
+     rebasing the Hurd branch and may surface new drift (e.g. the mseal
+     file was only hit when the float was tested).
+
+2. **conmon-hurd missing `/run/libpod/attach` on fresh installs (fixed in Podman).**
+   - `doCreate` bound `/run/libpod/attach/<id>` before any mkdir; watcher and
+     exec paths already created it, so long-lived guests masked the problem.
+     On a fresh VM create failed `bind: no such file or directory`, rc=126.
+   - Fix commit `e0138260c7`: create the attach directory before parent
+     listen and report errors on the sync pipe.
+
+3. **Hurd `O_NOFOLLOW` returns the untranslated mountpoint node (fixed in gVisor).**
+   - Gofer opens mount sources with `O_NOFOLLOW`; on Hurd a translator
+     mountpoint opened with `O_NOFOLLOW`/glibc's O_NOTRANS lookup returns the
+     underlying ext2fs directory (stat inode 130537, uid root) instead of the
+     9pfs translator (inode 19590650, uid nobody). The gofer's `Getdents64`
+     reopened by path without NOFOLLOW and saw the file, while `Walk` used
+     the underlying fd and failed ENOENT. Hurd's glibc nofollow check permits
+     root-owned translators but leaves the result untranslated.
+   - Fix commit `68aec9068`: Hurd `hostunix.Open`/`Openat` translate
+     `O_NOFOLLOW` to Hurd `O_NOLINK` (0x40), which follows translators and
+     returns the symlink node itself; then `Fstat` the fd and return
+     `ELOOP` for `S_IFLNK`, preserving atomic no-follow rejection. Verified
+     9pfs binds, `/tmp` binds, symlinks inside workspace, and outside
+     symlink containment.
+
+4. **Hurd pfinet rejects TCP keepalive timers; Node/libuv fails to connect (fixed in gVisor).**
+   - `node fetch` failed `connect ENOPROTOOPT 10.0.2.2:...`; runsc strace
+     showed `socket` and `TCP_NODELAY`/`SO_KEEPALIVE` succeed, then
+     `setsockopt(SOL_TCP, TCP_KEEPIDLE, 60) = -1 errno=92 (ENOPROTOOPT)`.
+     Linux accepts this; libuv treats the setsockopt failure as connection
+     error.
+   - Fix commit `375d7d0bc`: hostinet `SetSockOpt` treats `ENOPROTOOPT` on
+     Hurd for `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT` as a no-op.
+     Node fetch and Pi then worked end-to-end. Keepalive timers are not
+     actually enforced on Hurd (acceptable v1; document).
+
+5. **3 GB VM root disk can fill from vfs image + failed container clones.**
+   - `node:22-bookworm-slim` plus a few failed-start vfs clones filled root
+     to 98%; subsequent containers failed at `StartRoot` EOF/exit 128.
+     `podman system reset -f` + smaller `node:22-alpine` restored ~0.5 GB;
+     clean VM root before testing and avoid failed starts accumulating.
+   - Residual/requirement: vfs storage + preloaded agent image needs disk
+     headroom; failed starts can leave `vfs/dir/<id>` clones not tracked by
+     `podman ps -a`. For cells, use the aux disk or reset a throwaway VM;
+     Hurdbox deploy should stage minimal images and verify free space.
+
+6. **Default Podman network mode is bridge (fails on Hurd).**
+   - `podman run` without `--network` fails `networking is not supported on
+     hurd (net=none only)`; explicit `--network=none` is loopback-only and
+     explicit `--network=host` uses hostinet (fixed above). Hurdbox cell
+     commands should pass one explicitly.
+
+7. **gVisor per-spec flag annotation is not enabled.**
+   - `--annotation dev.gvisor.flag.network=host` failed create because
+     `--allow-flag-override` is off by default; not used. Podman's per-container
+     host-mode runtime arg is the supported path.
+
+8. **Platform mismatch warning is benign.**
+   - Pulling `linux/amd64` images on `hurd/amd64` prints a platform warning;
+     pulls need explicit `--platform linux/amd64`. Images run correctly under
+     the Sentry Linux ABI.
+
+9. **Crush glibc dependency in Alpine.**
+   - `/usr/bin/crush` requires glibc; `node:22-alpine` needs `gcompat` (via
+     apk during image build) or a glibc base image. Pi/Node is musl-native.
+
+## Phase 2/3 handoff notes (not implemented in these branches)
+
+- Hurdbox should add a Podman backend without changing the shared proxy/policy/
+  9p relay/state-cleanup model:
+  1. Build/stage artifacts using the two committed build scripts; stage
+     `stage.tgz` under `/usr/local/bin`, conmon/catatonit paths above,
+     `storage.conf`/`policy.json`; `podman load -i <prebuilt image tar>` in the
+     restricted VM (no registry pulls during cell use).
+  2. Boot the dedicated Hurd VM with QEMU `restrict=on`, `ipv6=off`, guestfwd
+     relays for 9p and credproxy only (verified with exact restricted setup).
+  3. Mount host workspace via 9pfs at the same absolute path (`settrans -ca`);
+     container gets `-v <path>:<path>:rw` (or `:ro`), `--network=host` (Podman
+     automatically adds runsc `--network=host`), workspace symlink/sentinel
+     behavior verified.
+  4. Create a long-lived cell container (`--init --network=host -v ...`) and
+     run agent commands with `podman exec`; inject `HURDBOX_PROXY_URL=http://10.0.2.2:<guestfwd-port>`
+     and dummy provider keys; `podman stop/rm -f` then discard VM.
+  5. Linux agent images: Pi bundle + Node 22 Alpine works (Pi 1.5.0); Linux
+     Crush needs gcompat in the preloaded image. Hurd `node-hurd`/`crush-hurd`
+     binaries do not run inside the Sentry.
+  6. Update Hurdbox tests to run egress/agent/crash/wedge against both
+     backends; preload images and keep generous startup timeouts.
+
+- Remaining known limitations: host keepalive timers ignored; vfs storage disk
+  pressure; rootful only; no checkpoint/top/cgroups/port publishing; machtrap
+  serialization; gVisor branch still pins the old base export until rebased.

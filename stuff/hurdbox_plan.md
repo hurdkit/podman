@@ -1,6 +1,9 @@
 # Hurdbox + Podman/GVisor Hurd cell — integration plan
 
-Status: proposed handoff plan (2026-12-30). No code changes in this tree yet.
+Status: Phase 0 (P0.1–P0.4) and Phase 1 verified in hurdkit VMs
+(2026-12-30). See `stuff/hurdbox_worklog.md` for evidence, fixes, issues and
+the Phase 2/3 handoff recipe. Phase 2/3 Hurdbox backend work remains for the
+Hurdbox branch.
 Scope: add a Podman container cell backend to `hurdbox` alongside the existing
 subhurd cell, using the Hurd Podman port in this fork and the Hurd gVisor port
 (`venatiodecorus/gvisor`, branch `hurd`). Read `stuff/hurd_plan.md` and
@@ -57,6 +60,10 @@ The Hurd branches are real, early-stage ports, not production code yet.
     flaky; fresh VMs and bounded probes are the established method.
   - The gVisor `hurd` branch has code and `sync-go-export-hurd.sh`, but its
     `stuff/runsc_plan.md` referenced by `stuff/hurd_plan.md` is not pushed.
+- 2026-12-30 status: all Phase 0 gates (fresh staging, 9pfs workspace binds,
+  restricted hostinet/credproxy reachability, Linux Pi agent) and the Phase 1
+  fresh-VM/lifecycle gate passed; fixes are in the `hurdbox-cell` branches
+  listed in `stuff/hurdbox_worklog.md`.
 
 ## 3. Target architecture
 
