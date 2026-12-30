@@ -2,8 +2,9 @@
 
 Date: 2026-12-30. Scope: Phase 0 spikes and Phase 1 Podman/gVisor wiring
 from `stuff/hurdbox_plan.md`, executed on a hurdkit `hurd.vm.qcow2` VM with
-the local Go/Hurd toolchain. Phase 2/3 Hurdbox backend work is left for the
-Hurdbox branch; the staging/runtime recipe is recorded below.
+the local Go/Hurd toolchain. Phase 2/3 Hurdbox backend work was implemented
+afterwards on the Hurdbox `podman-cell` branch; follow-up sibling fixes and
+implementation notes are recorded below.
 
 Branches:
 - `venatiodecorus/podman` branch `hurdbox-cell` (base `hurd` + plan commit)
@@ -197,7 +198,63 @@ Toolchain used locally:
       Hurd. Fixed in `gvisor/tools/hurd-xsys/unix/syscall_hurd_shim.go` and
       `podman/vendor/golang.org/x/sys/unix/syscall_hurd_shim.go`.
 
-## Phase 2/3 handoff notes (not implemented in these branches)
+11. **Hurd 9pfs buffers writes per open fd; gVisor gofer kept host fds open (fixed in gVisor).**
+    - `echo > /workspace/file` and Node writes were invisible on the host until
+      unmount; native Hurd probes showed 9pfs flushes a host fd's buffered
+      writes on close/fsync, while gVisor's lisafs `Flush` was unsupported and
+      no-op and the gofer retained the open host fd. Fixed in `runsc/gofer/fs/lisafs.go`
+      (`hurdbox-cell`): Hurd advertises lisafs `Flush` and `openFDLisa.Flush`
+      best-effort fsyncs the host fd. Verified shell and Node writes appear on
+      the host immediately after application close.
+
+12. **Hurd 9pfs `fsync` flushes but returns `EIO` (handled in gVisor).**
+    - Native Hurd `fsync`/`fdatasync` on 9pfs returns EIO after flushing data;
+      ext2fs succeeds. Node `fs.fsyncSync`, SQLite migrations, and other apps
+      treat that as an I/O error. `openFDLisa.Sync` on Hurd now ignores EIO
+      (post-flush) and returns success. Node built-in SQLite and Linux Crush
+      migrations then pass.
+
+13. **gVisor `pwritev2` rejected `RWF_NOAPPEND` (fixed in gVisor).**
+    - Node 22 on musl implements positional `fs.writeSync(fd, ..., pos)` through
+      `pwritev2(fd, iov, cnt, offset, RWF_NOAPPEND)`. gVisor accepted only
+      `RWF_HIPRI` and rejected the `0x20` flag, breaking Node SQLite and Linux
+      Crush. Added `linux.RWF_NOAPPEND`, honored it in gofer/tmpfs/vfs write
+      paths (per-IO suppression of `O_APPEND`), and verified Node SQLite in
+      tmpfs and 9pfs.
+
+14. **Podman Hurd left a stale default seccomp allowlist (fixed in Podman).**
+    - `generate.New("linux")` seeds the OCI spec with the generic runtime-tools
+      seccomp profile, which omits `preadv2`/`pwritev2`; `security_hurd.go` did
+      not clear or replace it. gVisor enforced the profile and returned EPERM on
+      `pwritev2`, breaking SQLite/Node writes. `securityConfigureGenerator` on
+      Hurd now clears `g.Config.Linux.Seccomp` (no libseccomp/Hurd host seccomp;
+      machtrap is the boundary). OCI config verified `seccomp: None`.
+
+15. **Same-path workspace under `/tmp` disabled gVisor's internal `/tmp` tmpfs.**
+    - runsc only mounts an internal tmpfs over `/tmp` when `/tmp` is empty; a
+      bind mount for a workspace under `/tmp/...` made it non-empty, leaving
+      `/tmp` on 9pfs where writable shared mmap fails `ENODEV` (SQLite WAL
+      `-shm` -> `SQLITE_IOERR_SHMOPEN`). Hurdbox `sandbox-podman.sh` now passes
+      explicit `--tmpfs /tmp` (skipped only when `/tmp` is the workspace
+      mountpoint); verified `/tmp` tmpfs + nested workspace bind.
+
+## Phase 2/3 implementation notes (Hurdbox `podman-cell` branch)
+
+Implemented in the Hurdbox `podman-cell` branch using the recipe above:
+- `scripts/env.sh` exports `PODMAN`/`GVISOR` and Hurd Go/cross-gcc paths;
+  `scripts/deploy-podman.sh` stages committed fork artifacts and the preloaded
+  image; `scripts/sandbox-podman.sh` implements up/run/enter/status/down/list
+  with the shared proxy/policy/9p relay model and persisted cell backend;
+  `agents.d/pi.sh`/`agents.d/crush.sh` stage Linux runtimes for Podman cells.
+- Hurdbox gates passed against these branches: `test-sandbox-egress.sh`,
+  `test-agent-launch.sh`, `test-agent-request.sh` (Pi + Linux Crush),
+  `test-sandbox-crash.sh`, `test-sandbox-wedge.sh`, and
+  `test-sandbox-podman-cli.sh` (status/list/run/TTY enter/down with persisted
+  backend, path with spaces under `/tmp`).
+- Residual Hurd 9pfs bug recorded in Hurdbox ancillary #50: `ftruncate` to a
+  nonzero length leaves size 0 on 9pfs; agent state stays on tmpfs `/tmp`.
+
+## Phase 2/3 handoff notes
 
 - Hurdbox should add a Podman backend without changing the shared proxy/policy/
   9p relay/state-cleanup model:
