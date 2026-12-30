@@ -116,6 +116,10 @@ Toolchain used locally:
      support upstream. Re-syncing to a newer master later will require
      rebasing the Hurd branch and may surface new drift (e.g. the mseal
      file was only hit when the float was tested).
+   - Review follow-up: the export worktree now runs `git clean -fdxq` on
+     checkout so re-syncing with a different `HURD_REF` or rebased export
+     cannot leave stale untracked Hurd files; verified with a planted stale
+     file removed on the second run.
 
 2. **conmon-hurd missing `/run/libpod/attach` on fresh installs (fixed in Podman).**
    - `doCreate` bound `/run/libpod/attach/<id>` before any mkdir; watcher and
@@ -135,9 +139,12 @@ Toolchain used locally:
    - Fix commit `68aec9068`: Hurd `hostunix.Open`/`Openat` translate
      `O_NOFOLLOW` to Hurd `O_NOLINK` (0x40), which follows translators and
      returns the symlink node itself; then `Fstat` the fd and return
-     `ELOOP` for `S_IFLNK`, preserving atomic no-follow rejection. Verified
-     9pfs binds, `/tmp` binds, symlinks inside workspace, and outside
-     symlink containment.
+     `ELOOP` for the symlink node, preserving atomic no-follow rejection.
+     Verified 9pfs binds, `/tmp` binds, symlinks inside workspace, and outside
+     symlink containment. Review follow-up: an intermediate-symlink probe on
+     Hurd (`/tmp/alias/file` where `alias` is a symlink) succeeded with both
+     `O_NOLINK` and `O_NOFOLLOW`, matching Linux final-component semantics;
+     no regression found.
 
 4. **Hurd pfinet rejects TCP keepalive timers; Node/libuv fails to connect (fixed in gVisor).**
    - `node fetch` failed `connect ENOPROTOOPT 10.0.2.2:...`; runsc strace
@@ -179,6 +186,16 @@ Toolchain used locally:
 9. **Crush glibc dependency in Alpine.**
    - `/usr/bin/crush` requires glibc; `node:22-alpine` needs `gcompat` (via
      apk during image build) or a glibc base image. Pi/Node is musl-native.
+
+10. **Hurd x/sys SCM_RIGHTS parser offset mismatch (fixed in both forks).**
+    - The shim encoded `UnixRights` data at `CMSG_ALIGN(sizeof(cmsghdr))`
+      = offset 16 (matching Hurd glibc `CMSG_DATA`), but
+      `ParseSocketControlMessage` copied data from offset 12, so
+      `UnixRights(7,9)` decoded garbage fds and wrong length.
+    - Fixed parser to use the aligned 16-byte offset and reject messages
+      shorter than that. Round-trip now prints `fds [7 9] err <nil>` on
+      Hurd. Fixed in `gvisor/tools/hurd-xsys/unix/syscall_hurd_shim.go` and
+      `podman/vendor/golang.org/x/sys/unix/syscall_hurd_shim.go`.
 
 ## Phase 2/3 handoff notes (not implemented in these branches)
 
