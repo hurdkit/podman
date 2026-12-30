@@ -76,22 +76,22 @@ const SEEK_SET = 0
 
 // File type bits, forwarded from syscall.
 const (
-	S_IFMT  = syscall.S_IFMT
+	S_IFMT   = syscall.S_IFMT
 	S_IFSOCK = syscall.S_IFSOCK
-	S_IFLNK = syscall.S_IFLNK
-	S_IFREG = syscall.S_IFREG
-	S_IFBLK = syscall.S_IFBLK
-	S_IFDIR = syscall.S_IFDIR
-	S_IFCHR = syscall.S_IFCHR
-	S_IFIFO = syscall.S_IFIFO
+	S_IFLNK  = syscall.S_IFLNK
+	S_IFREG  = syscall.S_IFREG
+	S_IFBLK  = syscall.S_IFBLK
+	S_IFDIR  = syscall.S_IFDIR
+	S_IFCHR  = syscall.S_IFCHR
+	S_IFIFO  = syscall.S_IFIFO
 )
 
 // flock(2) operation and lock types, forwarded from syscall.
 const (
-	F_RDLCK = syscall.F_RDLCK
-	F_WRLCK = syscall.F_WRLCK
-	F_UNLCK = syscall.F_UNLCK
-	F_SETLK = syscall.F_SETLK
+	F_RDLCK  = syscall.F_RDLCK
+	F_WRLCK  = syscall.F_WRLCK
+	F_UNLCK  = syscall.F_UNLCK
+	F_SETLK  = syscall.F_SETLK
 	F_SETLKW = syscall.F_SETLKW
 )
 
@@ -140,13 +140,13 @@ const (
 // is _IOW('t', 20, struct termios)); callers only pass these to
 // IoctlGet/SetTermios, which forwards to ioctl(2).
 const (
-	TCGETS   = syscall.TIOCGETA // 0x62251713 on Hurd amd64
-	TCSETS   = 0xa2251714       // TIOCSETA on Hurd; verified against cross glibc <bits/ioctls.h>
-	TIOCSETA = TCSETS
-	TCGETA   = syscall.TIOCGETA
+	TCGETS     = syscall.TIOCGETA // 0x62251713 on Hurd amd64
+	TCSETS     = 0xa2251714       // TIOCSETA on Hurd; verified against cross glibc <bits/ioctls.h>
+	TIOCSETA   = TCSETS
+	TCGETA     = syscall.TIOCGETA
 	TIOCGWINSZ = syscall.TIOCGWINSZ
 	TIOCSWINSZ = syscall.TIOCSWINSZ
-	TIOCGETA = syscall.TIOCGETA
+	TIOCGETA   = syscall.TIOCGETA
 )
 
 // Flock_t mirrors syscall.Flock_t for Hurd.
@@ -558,14 +558,14 @@ func Munmap(b []byte) error {
 // the rest match glibc <sys/mman.h> on Hurd — only PROT values that
 // diverge from Linux would break, and none do for these constants.
 const (
-	PROT_NONE  = syscall.PROT_NONE
-	PROT_READ  = syscall.PROT_READ
-	PROT_WRITE = syscall.PROT_WRITE
-	PROT_EXEC  = syscall.PROT_EXEC
-	MAP_SHARED = syscall.MAP_SHARED
+	PROT_NONE   = syscall.PROT_NONE
+	PROT_READ   = syscall.PROT_READ
+	PROT_WRITE  = syscall.PROT_WRITE
+	PROT_EXEC   = syscall.PROT_EXEC
+	MAP_SHARED  = syscall.MAP_SHARED
 	MAP_PRIVATE = syscall.MAP_PRIVATE
-	MAP_FIXED  = syscall.MAP_FIXED
-	MAP_ANON   = syscall.MAP_ANON
+	MAP_FIXED   = syscall.MAP_FIXED
+	MAP_ANON    = syscall.MAP_ANON
 )
 
 // Madvise advises the kernel on memory behavior via glibc
@@ -641,8 +641,8 @@ type SocketControlMessage struct {
 type Sockaddr = syscall.Sockaddr
 
 const (
-	EXDEV     = syscall.EXDEV
-	EAGAIN    = syscall.EAGAIN
+	EXDEV      = syscall.EXDEV
+	EAGAIN     = syscall.EAGAIN
 	MSG_CTRUNC = syscall.MSG_CTRUNC
 	SCM_RIGHTS = syscall.SCM_RIGHTS
 )
@@ -700,14 +700,15 @@ func copyDataFdsHurd(buf []byte, fds []int) {
 // ParseSocketControlMessage parses cmsgs from b.
 func ParseSocketControlMessage(b []byte) ([]SocketControlMessage, error) {
 	var msgs []SocketControlMessage
-	for len(b) >= sizeOfCmsghdrHurd {
+	dataOffset := cmsgAlignHurd(sizeOfCmsghdrHurd)
+	for len(b) >= dataOffset {
 		h := (*Cmsghdr)(unsafe.Pointer(&b[0]))
-		if h.Len < uint32(sizeOfCmsghdrHurd) || int(h.Len) > len(b) {
+		if h.Len < uint32(dataOffset) || int(h.Len) > len(b) {
 			return nil, errors.New("unix: invalid control message length")
 		}
-		dataLen := int(h.Len) - sizeOfCmsghdrHurd
+		dataLen := int(h.Len) - dataOffset
 		data := make([]byte, dataLen)
-		copy(data, b[sizeOfCmsghdrHurd:int(h.Len)])
+		copy(data, b[dataOffset:int(h.Len)])
 		msgs = append(msgs, SocketControlMessage{Header: *h, Data: data})
 		// advance by aligned length
 		adv := cmsgAlignHurd(int(h.Len))
@@ -824,13 +825,13 @@ func Fchownat(dirfd int, path string, uid int, gid int, flags int) error {
 // RLIMIT_* resource constants forwarded from syscall (values in
 // stdlib zerrors_hurd_amd64.go; RLIMIT_NOFILE=8 on Hurd).
 const (
-	RLIMIT_CPU     = syscall.RLIMIT_CPU
-	RLIMIT_FSIZE   = syscall.RLIMIT_FSIZE
-	RLIMIT_DATA    = syscall.RLIMIT_DATA
-	RLIMIT_STACK   = syscall.RLIMIT_STACK
-	RLIMIT_CORE    = syscall.RLIMIT_CORE
-	RLIMIT_NOFILE  = syscall.RLIMIT_NOFILE
-	RLIMIT_AS      = syscall.RLIMIT_AS
+	RLIMIT_CPU    = syscall.RLIMIT_CPU
+	RLIMIT_FSIZE  = syscall.RLIMIT_FSIZE
+	RLIMIT_DATA   = syscall.RLIMIT_DATA
+	RLIMIT_STACK  = syscall.RLIMIT_STACK
+	RLIMIT_CORE   = syscall.RLIMIT_CORE
+	RLIMIT_NOFILE = syscall.RLIMIT_NOFILE
+	RLIMIT_AS     = syscall.RLIMIT_AS
 )
 
 // Hurd glibc <bits/resource.h> enum order: CPU=0, FSIZE=1, DATA=2,
@@ -991,4 +992,3 @@ func ClockGettime(clk int, ts *Timespec) error {
 	}
 	return nil
 }
-
