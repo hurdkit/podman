@@ -1323,6 +1323,10 @@ func doCreate(a *createArgs) error {
 	// socket lives in /run/libpod/attach/<short-id>; libpod and this
 	// shim must agree on that path (keep in sync).
 	attachSockPath := attachSocketPathFor(a.containerID, false)
+	if err := os.MkdirAll(filepath.Dir(attachSockPath), 0o750); err != nil {
+		writeSync(syncPipe, syncInfo{Data: -1, Message: err.Error()})
+		return err
+	}
 	if err := os.Remove(attachSockPath); err != nil && !os.IsNotExist(err) {
 		watcherLogf("parent remove attach sock %s: %v", attachSockPath, err)
 		writeSync(syncPipe, syncInfo{Data: -1, Message: err.Error()})
