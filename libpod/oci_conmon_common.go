@@ -1387,6 +1387,12 @@ func (r *ConmonOCIRuntime) sharedConmonArgs(ctr *Container, cuuid, bundlePath, p
 		}
 		args = append(args, rFlags...)
 	}
+	// Hurd has no network namespace; runsc defaults to net=none, so
+	// host-network containers need the hostinet stack enabled per
+	// sandbox. The runtime flag is global to this runsc invocation.
+	if goruntime.GOOS == "hurd" && ctr.NetworkMode() == "host" {
+		args = append(args, "--runtime-arg", "--network=host")
+	}
 
 	if ctr.CgroupManager() == config.SystemdCgroupsManager && !ctr.config.NoCgroups && ctr.config.CgroupsMode != cgroupSplit {
 		args = append(args, "-s")
