@@ -7,3 +7,5 @@
 Specify the policy to select the seccomp profile. If set to *image*, Podman looks for a "io.containers.seccomp.profile" label in the container-image config and uses its value as a seccomp profile. Otherwise, Podman follows the *default* policy by applying the default profile unless specified otherwise via *--security-opt seccomp* as described below.
 
 Note that this feature is experimental and may change in the future.
+
+On GNU/Hurd there is no seccomp substrate: containers always run seccomp-unconfined under the gVisor machtrap sandbox. The *default* policy is accepted, while *image* is rejected with an error.

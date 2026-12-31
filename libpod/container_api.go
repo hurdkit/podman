@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -1139,6 +1140,9 @@ type ContainerCheckpointOptions struct {
 // options.PrintStats is set to true. Not setting options.PrintStats to true
 // will return nil and 0.
 func (c *Container) Checkpoint(ctx context.Context, options ContainerCheckpointOptions) (*define.CRIUCheckpointRestoreStatistics, int64, error) {
+	if runtime.GOOS == "hurd" {
+		return nil, 0, errors.New("checkpointing is not supported on Hurd (gVisor machtrap sandbox state dump is not implemented)")
+	}
 	logrus.Debugf("Trying to checkpoint container %s", c.ID())
 
 	if options.TargetFile != "" {
@@ -1170,6 +1174,9 @@ func (c *Container) Checkpoint(ctx context.Context, options ContainerCheckpointO
 // options.PrintStats is set to true. Not setting options.PrintStats to true
 // will return nil and 0.
 func (c *Container) Restore(ctx context.Context, options ContainerCheckpointOptions) (*define.CRIUCheckpointRestoreStatistics, int64, error) {
+	if runtime.GOOS == "hurd" {
+		return nil, 0, errors.New("restoring containers is not supported on Hurd (gVisor machtrap sandbox state dump is not implemented)")
+	}
 	if options.Pod == "" {
 		logrus.Debugf("Trying to restore container %s", c.ID())
 	} else {

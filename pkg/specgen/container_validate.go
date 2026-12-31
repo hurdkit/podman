@@ -158,5 +158,5 @@ func (s *SpecGenerator) Validate() error {
 		return errors.New("networks and static ip/mac address can only be used with Bridge mode networking")
 	}
 
-	return nil
+	return validatePlatformContainerSpec(s)
 }

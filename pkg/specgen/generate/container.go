@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -380,7 +381,7 @@ func CompleteSpec(ctx context.Context, r *libpod.Runtime, s *specgen.SpecGenerat
 	// Warn if NetNS mode is not compatible with PorMappings
 	if len(s.PortMappings) > 0 {
 		nsMode := s.NetNS.NSMode
-		if nsMode != "" && !isPortMappingCompatibleNetNSMode(nsMode) {
+		if nsMode != "" && !isPortMappingCompatibleNetNSMode(nsMode) && goruntime.GOOS != "hurd" {
 			warnings = append(warnings,
 				fmt.Sprintf("Port mappings have been discarded because \"%s\" network namespace mode does not support them", nsMode))
 		}
