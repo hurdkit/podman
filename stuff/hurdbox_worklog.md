@@ -229,6 +229,14 @@ Toolchain used locally:
       `pwritev2`, breaking SQLite/Node writes. `securityConfigureGenerator` on
       Hurd now clears `g.Config.Linux.Seccomp` (no libseccomp/Hurd host seccomp;
       machtrap is the boundary). OCI config verified `seccomp: None`.
+    - Follow-up (issue #1): Hurd threat model documented in
+      `stuff/hurd_plan.md` §3.5 (seccomp-unconfined; VM + gVisor/machtrap is
+      the boundary); `DefaultSeccompPath()` returns empty on Hurd; explicit
+      profile paths, inline profiles, and `--seccomp-policy image` now fail at
+      spec generation, while `seccomp=unconfined` remains accepted.
+      Regression test `pkg/specgen/generate/security_hurd_test.go` covers the
+      OCI config (no stale allowlist blocking `preadv2`/`pwritev2`) and seccomp
+      flag handling.
 
 15. **Same-path workspace under `/tmp` disabled gVisor's internal `/tmp` tmpfs.**
     - runsc only mounts an internal tmpfs over `/tmp` when `/tmp` is empty; a
@@ -237,6 +245,22 @@ Toolchain used locally:
       `-shm` -> `SQLITE_IOERR_SHMOPEN`). Hurdbox `sandbox-podman.sh` now passes
       explicit `--tmpfs /tmp` (skipped only when `/tmp` is the workspace
       mountpoint); verified `/tmp` tmpfs + nested workspace bind.
+
+16. **Podman Hurd cell limits: unsupported options now fail early; feature matrix documented (issue #2, fixed in Podman/Hurdbox).**
+    - Decision: Hurdbox v1 Podman cell contract is one rootful container per
+      disposable Hurd VM with `vfs` storage; resource limits, port publishing,
+      checkpoint/restore, rootless/non-vfs storage, and full supervision parity
+      are out of scope for v1 (VM/QEMU is the isolation/resource boundary, with
+      `CPU_NUM`/`RAM_MB`/aux disk controls). Feature matrix and rootful/vfs
+      requirement documented in Hurdbox README/PLAN and `stuff/hurd_plan.md`
+      §3.6.
+    - Podman Hurd now rejects port publishing (`-p`/`-P`), non-disabled
+      cgroups/cgroup parent, resource limits (container and pod), rootless
+      setup, and checkpoint/restore with clear early errors. Deferred feature
+      issues: `venatiodecorus/podman` #5 (cgroups/resource limits), #4
+      (checkpoint/restore), #7 (port publishing/network namespaces), #6
+      (rootless/non-vfs storage), #3 (stats/top/exec parity). Hurd regression
+      tests cover spec validation and checkpoint/restore diagnostics.
 
 ## Phase 2/3 implementation notes (Hurdbox `podman-cell` branch)
 

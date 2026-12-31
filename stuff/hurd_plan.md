@@ -193,8 +193,7 @@ builds):
    `oci_linux.go:145,219`, device rules) since runsc ignores it
    and Hurd has no substrate for it. Keep `process`, `rootfs`,
    `mounts` (plain binds runsc/gofer serves itself). Seccomp:
-   no-op (runsc's Sentry is the filter; host seccomp does not
-   exist on Hurd).
+   Hurd is explicitly seccomp-unconfined; see §3.5.
 5. **Pods/volumes/copy/top/stats:** `pod_internal_hurd.go`,
    `volume_internal_hurd.go`, `container_copy_hurd.go`,
    `container_top_hurd.go` (return unsupported — no `/proc`),
@@ -269,6 +268,60 @@ runsc-side question, `runsc_plan.md` U5/U6, not a libpod one.)
   else TunnelMode) — gated on Phase A (§3.0 gate), not before.
   Hurd always has `abiSupport` available since the same binary
   is the local engine; the `remote`-tagged build keeps TunnelMode.
+
+### 3.5 Seccomp / syscall policy
+
+Hurd has no libseccomp and no host seccomp/BPF substrate, and the
+Hurd Podman port has no seccomp profile loader. Every Podman Hurd
+cell container therefore runs **seccomp-unconfined**. The security
+boundary is the dedicated Hurd QEMU VM (with restricted networking
+and the host-side proxy) plus gVisor's Sentry and machtrap Mach
+task separation, not a syscall allowlist. This is the deliberate
+threat model for Hurd cells: `podman info` does not advertise
+seccomp, and no syscall confinement is claimed at the seccomp layer.
+
+`generate.New("linux")` still seeds the generic runtime-tools OCI
+seccomp profile, whose stale allowlist omits `preadv2`/`pwritev2`
+(breaking Node 22 musl positional writes and SQLite). Podman Hurd
+never inherits it: `securityConfigureGenerator` clears
+`Linux.Seccomp`, and `libpod.DefaultSeccompPath()` returns empty.
+`--security-opt seccomp=unconfined` is accepted and maps to the
+only supported posture. Explicit profile files, inline profiles,
+and `--seccomp-policy image` fail loudly at spec generation instead
+of being silently ignored.
+
+### 3.6 Podman Hurd cell feature contract (issue #2)
+
+The v1 Hurdbox Podman cell contract is **one rootful container per
+disposable Hurd VM with `vfs` storage**. Multi-container pods and
+per-container resource/network isolation are not part of that
+contract. Supported: `--network=host` or `--network=none`, preloaded
+images via `podman load`, bind/tmpfs/volume mounts, exec/attach via
+`conmon-hurd`/runsc, and reduced `podman stats` via sentry accounting.
+Not supported for v1: rootless mode, overlay/btrfs or persistent
+storage across VMs, port publishing (`-p`/`-P`), cgroups and
+CPU/memory/pids/blkio/cgroup-conf limits, checkpoint/restore,
+`podman top`, and multi-container resource isolation.
+
+Decision: resource limits, port publishing, checkpoint/restore,
+rootless/non-vfs storage, and full supervision parity are out of
+scope for v1; the VM/QEMU boundary (`CPU_NUM`, `RAM_MB`, aux disk,
+`restrict=on`) is the isolation/resource boundary. Deferred work is
+tracked in issues #5 (cgroups/resource limits), #7 (port publishing/
+network namespaces), #4 (checkpoint/restore), #6 (rootless/non-vfs
+storage), and #3 (stats/top/exec supervision parity).
+
+Unsupported options fail early with clear errors:
+
+- `pkg/specgen/platform_validate_hurd.go` rejects port publishing,
+  non-disabled `--cgroups`/cgroup parent, and resource limits (including
+  pod equivalents) during spec validation.
+- `SetupRootless` rejects rootless mode on Hurd.
+- `Container.Checkpoint`/`Restore` fail fast on Hurd (the lower-level
+  `ConmonOCIRuntime.CheckpointContainer` guard remains defense in depth).
+
+The full supported/unsupported matrix is documented in the Hurdbox
+README and PLAN.
 
 ## 4. Runtime supervision: the conmon problem
 

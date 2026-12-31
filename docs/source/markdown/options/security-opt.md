@@ -28,6 +28,8 @@ Note: Labeling can be disabled for all <<|pods/>>containers by setting label=fal
 - **seccomp=unconfined**: Turn off seccomp confinement for the <<container|pod>>.
 - **seccomp=profile.json**: JSON file to be used as a seccomp filter. Note that the `io.podman.annotations.seccomp` annotation is set with the specified value as shown in `podman inspect`.
 
+Note: On GNU/Hurd there is no libseccomp or host seccomp substrate. Hurd containers always run seccomp-unconfined under the gVisor machtrap sandbox, so **seccomp=unconfined** is accepted while profile files and inline profiles are rejected with an error.
+
 - **proc-opts**=_OPTIONS_ : Comma-separated list of options to use for the /proc mount. More details
   for the possible mount options are specified in the **proc(5)** man page.
 

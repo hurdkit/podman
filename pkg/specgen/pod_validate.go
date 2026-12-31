@@ -90,5 +90,5 @@ func (p *PodSpecGenerator) Validate() error {
 		}
 	}
 
-	return nil
+	return validatePlatformPodSpec(p)
 }

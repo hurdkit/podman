@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -76,6 +77,12 @@ func JSONDeepCopy(from, to any) error {
 // if it exists, first it checks OverrideSeccomp and then default.
 // If neither exist function returns ""
 func DefaultSeccompPath() (string, error) {
+	// Hurd has no libseccomp or seccomp profile loader; containers run
+	// seccomp-unconfined under runsc machtrap (see security_hurd.go).
+	if goruntime.GOOS == "hurd" {
+		return "", nil
+	}
+
 	def, err := config.Default()
 	if err != nil {
 		return "", err
