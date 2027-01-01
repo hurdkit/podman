@@ -277,6 +277,11 @@ func persistentPreRunE(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
+	// Reject before engine initialization opens root-owned state on Hurd.
+	if runtime.GOOS == "hurd" && !registry.IsRemote() && os.Geteuid() != 0 {
+		return errors.New("rootless mode is not supported on Hurd - run podman as root")
+	}
+
 	checkSupportedCgroups()
 
 	podmanConfig := registry.PodmanConfig()
