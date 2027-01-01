@@ -316,7 +316,9 @@ Unsupported options fail early with clear errors:
 - `pkg/specgen/platform_validate_hurd.go` rejects port publishing,
   non-disabled `--cgroups`/cgroup parent, and resource limits (including
   pod equivalents) during spec validation.
-- `SetupRootless` rejects rootless mode on Hurd.
+- `persistentPreRunE` rejects non-root local Hurd commands before engine
+  initialization can open root-owned state; `SetupRootless` retains the same
+  guard for direct engine callers.
 - `Container.Checkpoint`/`Restore` fail fast on Hurd (the lower-level
   `ConmonOCIRuntime.CheckpointContainer` guard remains defense in depth).
 

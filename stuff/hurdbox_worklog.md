@@ -261,6 +261,20 @@ Toolchain used locally:
       (checkpoint/restore), #7 (port publishing/network namespaces), #6
       (rootless/non-vfs storage), #3 (stats/top/exec parity). Hurd regression
       tests cover spec validation and checkpoint/restore diagnostics.
+    - Follow-up (2027-01-01): running `podman version` as a real non-root user
+      exposed an initialization-order bug: the local engine tried to open
+      `/run/libpod/events/events.log` before `SetupRootless` could return the
+      documented error. `persistentPreRunE` now rejects non-root local Hurd
+      commands before engine initialization, while `SetupRootless` remains a
+      guard for direct engine callers. `cmd/podman/root_hurd_test.go` exercises
+      the early guard in a dropped-credential helper process. Also added
+      `libpod/container_top_hurd_test.go` for the stable `top` diagnostic.
+    - Fresh-VM CLI verification against the rebuilt artifacts: non-root
+      `podman version`, `-p`, `--memory`, a seccomp profile path, checkpoint,
+      and `top` all fail with their documented Hurd diagnostics. Overlay on a
+      fresh graphroot fails `driver not supported`; `podman stats --no-stream`
+      returns live sentry CPU/memory/pid accounting. The rootful same-path
+      workspace/exec/TTY/down integration gate remains green.
 
 ## Phase 2/3 implementation notes (Hurdbox `podman-cell` branch)
 
